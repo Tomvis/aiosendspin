@@ -348,7 +348,7 @@ async def test_unimplemented_roles_notice_names_the_device(
 
     assert (
         "[dev] Client Kitchen ERROR forged (Acme, software 1.2.3) offered roles/versions "
-        "this server does not implement: ['player@v99']"
+        "this server does not implement: player@v99"
     ) in caplog.messages
 
 
@@ -401,9 +401,6 @@ async def test_hello_wire_type_deviation_is_flagged_before_attach(
         assert f"[unknown-client] non-compliant client Kitchen: {reason}" in caplog.messages
 
 
-_OPUS_FORMAT = {"codec": "opus", "channels": 2, "sample_rate": 48000, "bit_depth": 16}
-
-
 @pytest.mark.parametrize(
     ("overrides", "reason"),
     [
@@ -419,11 +416,11 @@ _OPUS_FORMAT = {"codec": "opus", "channels": 2, "sample_rate": 48000, "bit_depth
         ),
         pytest.param(
             {
-                "supported_roles": ["player@v1"],
-                "player@v1_support": {"supported_formats": [_OPUS_FORMAT], "buffer_capacity": 1},
+                "supported_roles": ["source@v1"],
+                "source@v1_support": {"features": {"line_sense": True}},
             },
-            "client/hello player@v1_support listed neither flac nor pcm",
-            id="opus-only-player",
+            "client/hello sent the removed source@v1_support",
+            id="source-support",
         ),
         pytest.param(
             {"device_info": {"mac_address": "AA:BB:CC:DD:EE:FF"}},
@@ -509,6 +506,35 @@ async def test_strict_server_rejects_hello_deviation_before_attach(
 
     assert str(excinfo.value) == reason
     assert server.get_client("dev") is None
+
+
+@pytest.mark.asyncio
+async def test_strict_server_accepts_opus_only_player() -> None:
+    """A player listing only opus formats passes the strict hello checks."""
+    server = _make_server(allow_noncompliant_clients=False)
+    opus = {"codec": "opus", "channels": 2, "sample_rate": 48000, "bit_depth": 16}
+    payload = {
+        "name": "Kitchen",
+        "supported_roles": ["player@v1"],
+        "player@v1_support": {"supported_formats": [opus], "buffer_capacity": 1},
+        "supported_pair_methods": {"pairing_psk": {}},
+        "unpaired_access": {"enabled": False},
+    }
+    conn = SendspinConnection(server, wsock_client=AsyncMock())
+    psk = generate_psk()
+    conn._client_id = "dev"  # noqa: SLF001
+    conn._noise_psk = ResolvedPsk(  # noqa: SLF001
+        psk_id=psk_id_for(psk),
+        psk=psk,
+        category=PskCategory.LONG_TERM,
+        counterparty_id="dev",
+    )
+
+    raw = orjson.dumps({"type": "client/hello", "payload": payload}).decode()
+    await conn._ingest_client_hello_checked(raw)  # noqa: SLF001
+    await server.close()
+
+    assert server.get_client("dev") is not None
 
 
 @pytest.mark.parametrize(

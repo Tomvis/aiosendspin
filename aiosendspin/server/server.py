@@ -10,7 +10,7 @@ from collections.abc import Set as AbstractSet
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
-from ipaddress import ip_address
+from ipaddress import IPv4Address, ip_address
 from urllib.parse import urlsplit
 
 from aiohttp import (
@@ -35,6 +35,7 @@ from aiosendspin.clock import Clock, RawMonotonicClock
 from aiosendspin.models.core import ClientHelloPayload
 from aiosendspin.models.management import MANAGEMENT_DEPRECATION
 from aiosendspin.models.types import ConnectionReason, GoodbyeReason, PairMethod
+from aiosendspin.noise.driver import HandshakeAbortedError
 from aiosendspin.noise.keys import Identity
 from aiosendspin.noise.pairing import (
     InvalidPairingCodeError,
@@ -45,7 +46,13 @@ from aiosendspin.noise.pairing import (
     PairingTimeoutError,
 )
 from aiosendspin.noise.trust_store import ServerPairingStore, TrustedUnpairedClient
-from aiosendspin.util import create_task, get_local_ip, warn_deprecated
+from aiosendspin.util import (
+    FRIENDLY_NAME_MAX_BYTES,
+    create_task,
+    get_local_ip,
+    truncate_utf8,
+    warn_deprecated,
+)
 
 from .client import SendspinClient
 from .connection import SendspinConnection
@@ -61,7 +68,8 @@ MAX_RECONNECT_BACKOFF_S = 300.0
 # a successful but broken session may cause a reconnection every second.
 STABLE_SERVER_INITIATED_SESSION_S = 10.0
 _CLIENT_SERVICE_TYPE = "_sendspin._tcp.local."
-# Continued mDNS querying while no client is known, doubling up to RFC 6762's 60 minute cap.
+# Continued mDNS querying while no client is known or a wanted client is missing, doubling up
+# to RFC 6762's 60 minute cap.
 _MDNS_REQUERY_FIRST_S = 30.0
 _MDNS_REQUERY_MAX_S = 3600.0
 _NO_REDIAL_GOODBYE_REASONS: frozenset[GoodbyeReason] = frozenset(
@@ -79,6 +87,14 @@ _NO_PLAYBACK_RECLAIM_GOODBYE_REASONS: frozenset[GoodbyeReason] = frozenset(
         GoodbyeReason.PAIRING_REQUIRED,
     }
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _MdnsGoodbyeBlock:
+    """Stops mDNS from redialing a client after a goodbye without a reconnect request."""
+
+    url: str
+    survives_removal: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,7 +263,8 @@ class SendspinServer:
         Args:
             loop: Event loop the server runs on.
             identity: The server's long-term Noise identity.
-            server_name: Human-readable name advertised to clients.
+            server_name: Human-readable name advertised to clients, who get at most
+                64 bytes of it in UTF-8.
             client_session: Shared aiohttp session, or None to create and own one.
             pairing_store: Persistent store for pairing records and config.
             allow_unencrypted: Accept legacy unencrypted clients over the non-spec
@@ -280,6 +297,12 @@ class SendspinServer:
         self._identity = identity
         self._id = identity.peer_id
         self._name = server_name
+        if len(server_name.encode()) > FRIENDLY_NAME_MAX_BYTES:
+            logger.debug(
+                "Server name is over %d bytes in UTF-8, clients get it truncated: %s",
+                FRIENDLY_NAME_MAX_BYTES,
+                server_name,
+            )
         self._languages = tuple(languages) if languages is not None else None
         self._pairing_store = pairing_store
         self._allow_unencrypted = allow_unencrypted
@@ -315,10 +338,11 @@ class SendspinServer:
         self._initial_connect_succeeded: set[str] = set()
         self._connection_options: dict[str, _ServerInitiatedConnectionOptions] = {}
         self._connection_reasons: dict[str, ConnectionReason] = {}  # url → reason
-        # Pairing intents handed to an already-running dial task, consumed on its next dial.
+        # Pairing intents handed to an already-running dial task, consumed on its next dial
+        # or once its connection completes the handshake.
         self._pending_pairing_attempts: dict[str, PairingAttempt] = {}
         # The client each dial attempt pairs and its caller's waiter, keyed by attempt identity.
-        self._pairing_waiters: dict[int, tuple[str, asyncio.Future[None]]] = {}
+        self._pairing_waiters: dict[int, tuple[str, asyncio.Future[SendspinConnection | None]]] = {}
         # Waited-on attempts whose dial was started for them, keyed by attempt identity.
         self._dial_owners: set[int] = set()
         self._client_urls: dict[str, str] = {}  # client_id → url
@@ -331,8 +355,12 @@ class SendspinServer:
         self._pending_connections = set()
 
         self._mdns_client_urls: dict[str, str] = {}
-        # mDNS URLs whose client said goodbye with a no-reconnect reason.
-        self._mdns_goodbye_urls: set[str] = set()
+        # mDNS service names whose client ended its session without asking for a reconnect.
+        self._mdns_goodbye_blocks: dict[str, _MdnsGoodbyeBlock] = {}
+        # Removed mDNS services (name → last URL) whose client the server still wants to reach.
+        self._mdns_missing_clients: dict[str, str] = {}
+        # URLs of removed mDNS services whose dial task stops once its connection closes.
+        self._mdns_removed_urls: set[str] = set()
         self._dial_connections: dict[str, SendspinConnection] = {}
         # URLs dialed explicitly while their dial task's connection was closing.
         self._redial_urls: set[str] = set()
@@ -390,6 +418,20 @@ class SendspinServer:
     def name(self) -> str:
         """Return the human-readable server name."""
         return self._name
+
+    async def set_name(self, name: str) -> None:
+        """Rename the server in its mDNS record and in later ``server/hello`` messages.
+
+        Connected clients keep the old name until they reconnect.
+        """
+        self._name = name
+        if self._zc is None or self._mdns_service is None:
+            return
+        info = self._mdns_service_info(
+            self._mdns_service.parsed_addresses(), self._mdns_service.port, self.API_PATH
+        )
+        self._mdns_service = info
+        await (await self._zc.async_update_service(info))
 
     @property
     def languages(self) -> tuple[str, ...] | None:
@@ -569,7 +611,7 @@ class SendspinServer:
             return
         self._unencrypted_refused_peers.add(peer)
         logger.warning(
-            "Refused unencrypted legacy connection from %s (transition mode is off)", peer
+            "Refused unencrypted legacy connection from %s (transition mode is off or strict)", peer
         )
 
     def _signal_client_connected(self, client_id: str) -> None:
@@ -615,7 +657,8 @@ class SendspinServer:
 
         By default, initial connection failures are logged and stop the background task.
         Once connected, the task reconnects with capped exponential backoff until the
-        client says goodbye without asking for a reconnect, or the URL is disconnected.
+        client says goodbye without asking for a reconnect, its mDNS service is removed, or the
+        URL is disconnected.
         If mDNS discovery is unavailable, callers can build a full client WebSocket URL
         from a configured hostname/IP, port, and path, then pass
         retry_initial_connection=True to keep retrying until the client is reachable.
@@ -623,11 +666,16 @@ class SendspinServer:
         ``retry_indefinitely`` is deprecated and ignored: reconnection never gives up.
 
         ``pairing_attempt`` carries an operator-initiated pairing intent for this dial;
-        when a dial task already exists it is queued for that task's next dial.
+        when a dial task already exists it is queued for that task's next dial. When the
+        attempt's client (its ``client_id``, or the client known at ``url``) is connected,
+        the attempt runs on that connection instead and nothing is dialed. It is dropped when
+        that connection is already in a pairing attempt.
 
         A ``PLAYBACK`` reason applies to the next connection only. Later reconnects use
         ``DISCOVERY``.
         """
+        if self._pair_on_existing_connection(url, pairing_attempt):
+            return
         # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
         if connection_reason is ConnectionReason.MANAGEMENT:
             warn_deprecated("ConnectionReason.MANAGEMENT", MANAGEMENT_DEPRECATION)
@@ -647,7 +695,7 @@ class SendspinServer:
         retry_initial_connection: bool = False,
         pairing_attempt: PairingAttempt | None = None,
     ) -> None:
-        self._mdns_goodbye_urls.discard(url)
+        self._clear_mdns_redial_limits(url)
         self._set_connection_options(url, retry_initial_connection=retry_initial_connection)
         self._connection_reasons[url] = connection_reason
         prev_task = self._connection_tasks.get(url)
@@ -677,7 +725,8 @@ class SendspinServer:
         With ``retry_initial_connection=True`` this waits until the client is reachable or
         the call is cancelled, so callers wanting a deadline must apply their own timeout.
         ``retry_indefinitely`` is deprecated and ignored: reconnection never gives up.
-        A ``PLAYBACK`` reason applies to the next connection only, as in ``connect_to_client``.
+        A ``PLAYBACK`` reason applies to the next connection only, and a ``pairing_attempt``
+        for a connected client runs on its connection, as in ``connect_to_client``.
 
         Raises:
             ClientConnectionError: If the initial connection to the client fails.
@@ -685,14 +734,20 @@ class SendspinServer:
             TimeoutError: If the initial connection attempt times out.
             Exception: Other unexpected errors during the initial connection attempt.
         """
+        if self._pair_on_existing_connection(url, pairing_attempt):
+            return
         self._redial_if_closing(url)
-        self._mdns_goodbye_urls.discard(url)
+        self._clear_mdns_redial_limits(url)
         self._set_connection_options(url, retry_initial_connection=retry_initial_connection)
         # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
         if connection_reason is ConnectionReason.MANAGEMENT:
             warn_deprecated("ConnectionReason.MANAGEMENT", MANAGEMENT_DEPRECATION)
         self._connection_reasons[url] = connection_reason
         if url in self._initial_connect_succeeded:
+            if pairing_attempt is not None:
+                self._dial(
+                    url, connection_reason=connection_reason, pairing_attempt=pairing_attempt
+                )
             return
 
         waiter: asyncio.Future[None] = self._loop.create_future()
@@ -710,6 +765,21 @@ class SendspinServer:
             self._connection_tasks[url] = self._create_dial_task(url, pairing_attempt)
 
         await waiter
+
+    def _pair_on_existing_connection(self, url: str, attempt: PairingAttempt | None) -> bool:
+        """Start ``attempt`` on its client's live connection, returning whether it did."""
+        if attempt is None:
+            return False
+        client_id = attempt.client_id or self.get_client_id_for_url(url)
+        client = self.get_client(client_id) if client_id is not None else None
+        connection = client.connection if client is not None else None
+        if connection is None or connection._disconnecting:  # noqa: SLF001
+            return False
+        if connection._attempt_running:  # noqa: SLF001
+            logger.debug("Dropping pairing attempt: client %s is already pairing", client_id)
+            return True
+        create_task(self._pair_in_background(connection, attempt))
+        return True
 
     def _create_dial_task(
         self, url: str, pairing_attempt: PairingAttempt | None
@@ -768,15 +838,20 @@ class SendspinServer:
         ``PairingError`` when a newer attempt replaces it, the dial ends first or a different
         client answers at that address. A reconnect already running for that address carries
         the attempt on its next dial, or fails it with ``PairingDialError``. An attempt
-        queued behind a session that is already connecting waits until that session ends, so
-        callers wanting a deadline must apply their own timeout. Raises ``ValueError`` for an
-        unknown client or one with no known address.
+        queued behind a session that is already connecting runs on that session once its
+        handshake completes, so callers wanting a deadline must apply their own timeout.
+        Raises ``ValueError`` for an unknown client or one with no known address.
         """
         client = self.get_client(client_id)
         if client is not None and client.connection is None:
-            await self._pair_by_dial(client_id, attempt)
-            return
-        connection = self._connection_for(client_id)
+            connection = await self._pair_by_dial(client_id, attempt)
+            if connection is None:
+                return
+        else:
+            connection = self._connection_for(client_id)
+        await self._pair_on(connection, attempt)
+
+    async def _pair_on(self, connection: SendspinConnection, attempt: PairingAttempt) -> None:
         try:
             await connection.initiate_pairing(attempt)
         except (PairingAbortError, PairingTimeoutError, InvalidPairingCodeError):
@@ -785,19 +860,30 @@ class SendspinServer:
             await connection.disconnect(retry_connection=False)
             raise
 
-    async def _pair_by_dial(self, client_id: str, attempt: PairingAttempt) -> None:
+    async def _pair_in_background(
+        self, connection: SendspinConnection, attempt: PairingAttempt
+    ) -> None:
+        try:
+            await self._pair_on(connection, attempt)
+        except (PairingError, HandshakeAbortedError) as err:
+            logger.debug("Pairing attempt failed: %r", err)
+
+    async def _pair_by_dial(
+        self, client_id: str, attempt: PairingAttempt
+    ) -> SendspinConnection | None:
+        """Dial ``client_id`` with ``attempt``, returning a connection to run it on, if any."""
         url = self._client_urls.get(client_id)
         if url is None:
             raise ValueError(f"client {client_id} is not connected and has no known address")
         if attempt.method is PairMethod.PAIRING_PSK and attempt.client_id != client_id:
             raise InvalidPairingCodeError("pairing token is for another client")
-        waiter: asyncio.Future[None] = self._loop.create_future()
+        waiter: asyncio.Future[SendspinConnection | None] = self._loop.create_future()
         self._pairing_waiters[id(attempt)] = (client_id, waiter)
         if url not in self._connection_tasks or self._dial_closing_for_good(url):
             self._dial_owners.add(id(attempt))
         try:
             self.connect_to_client(url, pairing_attempt=attempt)
-            await waiter
+            return await waiter
         except asyncio.CancelledError:
             await self._withdraw_pairing_dial(url, attempt)
             raise
@@ -834,6 +920,22 @@ class SendspinServer:
             self._settle_pairing_attempt(
                 replaced, PairingError("replaced by a newer pairing attempt")
             )
+
+    def _run_queued_pairing(self, url: str, client_id: str, connection: SendspinConnection) -> None:
+        """Run the attempt queued for ``url`` on the dial connection that admitted its client."""
+        attempt = self._pending_pairing_attempts.get(url)
+        if attempt is None:
+            return
+        entry = self._pairing_waiters.get(id(attempt))
+        if entry is not None and entry[0] != client_id:
+            return
+        del self._pending_pairing_attempts[url]
+        if entry is None:
+            create_task(self._pair_in_background(connection, attempt))
+            return
+        del self._pairing_waiters[id(attempt)]
+        if not entry[1].done():
+            entry[1].set_result(connection)
 
     def _dial_target(self, url: str, attempt: PairingAttempt | None) -> str | None:
         """Return the client a dial to ``url`` is meant to reach, preferring the attempt's."""
@@ -890,10 +992,12 @@ class SendspinServer:
     async def unpair(self, client_id: str) -> None:
         """Drop the pairing with a connected client: remove our record and tell it to drop its own.
 
+        Also unstages any Pairing PSK staged for the client.
         Raises ``ValueError`` if the client is not currently connected.
         """
         connection = self._connection_for(client_id)
         await self.pairing_store.remove_record(client_id)
+        await self.pairing_store.unstage_pairing_psk(client_id)
         connection.forget_credential_mismatch()
         # A Sentinel session ignores server/unpair and stays up, so re-announce what it may
         # now do; a long-term one closes on the message and never sees the activation.
@@ -1187,13 +1291,21 @@ class SendspinServer:
                         first_connection_succeeded = False
                     elif not conn.should_retry_server_initiated_connection:
                         reason = conn.goodbye_reason
-                        if url in self._mdns_client_urls.values() and _ended_without_redial(conn):
-                            self._mdns_goodbye_urls.add(url)
+                        names = [n for n, u in self._mdns_client_urls.items() if u == url]
+                        if reason in _NO_REDIAL_GOODBYE_REASONS:
+                            # A service removed before this goodbye stays blocked once it returns.
+                            names += [n for n, u in self._mdns_missing_clients.items() if u == url]
+                        if names and _ended_without_redial(conn):
+                            for name in names:
+                                self._block_mdns_redial(name, url, conn)
                         logger.debug(
                             "Not reconnecting to %s (goodbye reason: %s)",
                             url,
                             reason.value if reason is not None else "none",
                         )
+                        break
+                    elif url in self._mdns_removed_urls:
+                        logger.debug("Not reconnecting to %s: its mDNS service was removed", url)
                         break
 
                     if self._client_session.closed:
@@ -1227,6 +1339,10 @@ class SendspinServer:
                             return
                     else:
                         logger.debug("Connection task for %s failed: %s", url, err)
+
+                if dial_error is not None and url in self._mdns_removed_urls:
+                    logger.debug("Not reconnecting to %s: its mDNS service was removed", url)
+                    break
 
                 sleep_s = min(backoff, MAX_RECONNECT_BACKOFF_S)
                 logger.debug("Trying to reconnect to client at %s in %.1fs", url, sleep_s)
@@ -1269,24 +1385,47 @@ class SendspinServer:
         self._retry_events.pop(url, None)
         self._dial_connections.pop(url, None)
         self._redial_urls.discard(url)
+        self._mdns_removed_urls.discard(url)
         if pending_attempt := self._pending_pairing_attempts.pop(url, None):
             self._settle_pairing_attempt(pending_attempt, unused_error)
         self._initial_connect_succeeded.discard(url)
         self._connection_options.pop(url, None)
         self._connection_reasons.pop(url, None)
 
-    async def start_server(
+    async def start_server(  # noqa: PLR0915
         self,
         port: int = 8927,
         host: str = "0.0.0.0",
         advertise_addresses: list[str] | None = None,
         *,
         discover_clients: bool = True,
+        zeroconf_interfaces: Sequence[str] | None = None,
     ) -> None:
-        """Start the server HTTP listener and (optionally) mDNS discovery/advertising."""
+        """Start the server HTTP listener and (optionally) mDNS discovery/advertising.
+
+        Args:
+            port: TCP port to listen on.
+            host: Address to listen on, or "0.0.0.0" for all addresses.
+            advertise_addresses: Addresses in the server's mDNS record, or None for
+                ``host``. When ``host`` is "0.0.0.0", None means the address of the
+                default route, or ``zeroconf_interfaces`` when there is no default route.
+            discover_clients: Browse mDNS for clients and connect to them.
+            zeroconf_interfaces: IPv4 addresses of the interfaces mDNS runs on, or None
+                for ``host``, or the default interface when ``host`` is "0.0.0.0".
+
+        Raises:
+            ValueError: If ``zeroconf_interfaces`` holds anything but IPv4 addresses.
+        """
         if self._app is not None:
             logger.warning("Server is already running")
             return
+        if zeroconf_interfaces is not None:
+            try:
+                for address in zeroconf_interfaces:
+                    IPv4Address(address)
+            except ValueError as err:
+                msg = f"zeroconf_interfaces must hold IPv4 addresses: {err}"
+                raise ValueError(msg) from err
 
         logger.info("Starting Sendspin server on port %d", port)
         self._app = self._create_web_application()
@@ -1314,17 +1453,23 @@ class SendspinServer:
         logger.info("Sendspin server started successfully on %s:%d", host, port)
 
         try:
-            self._zc = AsyncZeroconf(
-                ip_version=IPVersion.V4Only,
-                interfaces=[host] if host != "0.0.0.0" else InterfaceChoice.All,
-            )
+            interfaces: list[str] | InterfaceChoice
+            if zeroconf_interfaces is not None:
+                interfaces = list(zeroconf_interfaces)
+            elif host != "0.0.0.0":
+                interfaces = [host]
+            else:
+                interfaces = InterfaceChoice.All  # fork NET-15: Default = default route only
+            self._zc = AsyncZeroconf(ip_version=IPVersion.V4Only, interfaces=interfaces)
 
             if advertise_addresses is not None:
                 addresses = advertise_addresses
+            elif host != "0.0.0.0":
+                addresses = [host]
             elif local_ip := get_local_ip():
                 addresses = [local_ip]
             else:
-                addresses = []
+                addresses = list(zeroconf_interfaces or [])
 
             if addresses:
                 await self._start_mdns_advertising(
@@ -1399,21 +1544,8 @@ class SendspinServer:
         if self._mdns_service is not None:
             await self._zc.async_unregister_service(self._mdns_service)
 
-        service_type = "_sendspin-server._tcp.local."
-        properties: dict[str, str] = {}
-        if self._name:
-            properties["name"] = self._name
-        properties["path"] = path
-
         try:
-            info = AsyncServiceInfo(
-                type_=service_type,
-                name=f"{self._id}.{service_type}",
-                server=f"{self._id}.local.",
-                parsed_addresses=addresses,
-                port=port,
-                properties=properties,
-            )
+            info = self._mdns_service_info(addresses, port, path)
             await self._zc.async_register_service(info)
             self._mdns_service = info
             logger.debug("mDNS advertising server on port %d with path %s", port, path)
@@ -1427,6 +1559,23 @@ class SendspinServer:
                 addresses,
                 e,
             )
+
+    def _mdns_service_info(
+        self, addresses: list[str], port: int | None, path: str
+    ) -> AsyncServiceInfo:
+        service_type = "_sendspin-server._tcp.local."
+        properties: dict[str, str] = {}
+        if self._name:
+            properties["name"] = truncate_utf8(self._name, FRIENDLY_NAME_MAX_BYTES)
+        properties["path"] = path
+        return AsyncServiceInfo(
+            type_=service_type,
+            name=f"{self._id}.{service_type}",
+            server=f"{self._id}.local.",
+            parsed_addresses=addresses,
+            port=port,
+            properties=properties,
+        )
 
     async def _start_mdns_discovery(self) -> None:
         assert self._zc is not None
@@ -1446,7 +1595,7 @@ class SendspinServer:
     def _mdns_requery(self, delay_s: float) -> None:
         self._mdns_requery_handle = None
         browser = self._mdns_browser
-        if browser is None or self._mdns_client_urls:
+        if browser is None or (self._mdns_client_urls and not self._mdns_missing_clients):
             return
         # python-zeroconf stops querying after its startup queries while its cache is empty.
         browser.query_scheduler.async_send_ready_queries(
@@ -1464,7 +1613,7 @@ class SendspinServer:
         if state_change in (ServiceStateChange.Added, ServiceStateChange.Updated):
 
             def _schedule_add() -> None:
-                create_task(self._handle_service_added(zeroconf, service_type, name, state_change))
+                create_task(self._handle_service_added(zeroconf, service_type, name))
 
             self._loop.call_soon_threadsafe(_schedule_add)
         elif state_change is ServiceStateChange.Removed:
@@ -1475,7 +1624,6 @@ class SendspinServer:
         zeroconf: Zeroconf,
         service_type: str,
         name: str,
-        state_change: ServiceStateChange,
     ) -> None:
         info = AsyncServiceInfo(service_type, name)
         if not info.load_from_cache(zeroconf):
@@ -1485,15 +1633,15 @@ class SendspinServer:
         if url is None:
             return
         old_url = self._mdns_client_urls.get(name)
-        if state_change is ServiceStateChange.Updated and (
-            old_url in self._mdns_goodbye_urls or self._is_closing_without_redial(old_url)
-        ):
+        self._mdns_missing_clients.pop(name, None)
+        if old_url is not None and name not in self._mdns_goodbye_blocks:
+            self._block_mdns_redial_if_closing(name, old_url)
+        if (block := self._mdns_goodbye_blocks.get(name)) is not None:
             logger.debug("Not redialing %s after its goodbye on an mDNS update", name)
-            if url != old_url:
-                self._mdns_goodbye_urls.discard(old_url)
-                self._mdns_goodbye_urls.add(url)
-                self._mdns_client_urls[name] = url
-                for client_id in [c for c, u in self._client_urls.items() if u == old_url]:
+            self._mdns_client_urls[name] = url
+            if url != block.url:
+                self._mdns_goodbye_blocks[name] = _MdnsGoodbyeBlock(url, block.survives_removal)
+                for client_id in [c for c, u in self._client_urls.items() if u == block.url]:
                     self.register_client_url(client_id, url)
             return
         if old_url is not None and old_url != url and old_url in self._connection_tasks:
@@ -1545,25 +1693,48 @@ class SendspinServer:
         )
         return True
 
-    def _is_closing_without_redial(self, url: str | None) -> bool:
-        if url is None or not self._dial_closing_for_good(url):
-            return False
-        return url not in self._redial_urls and _ended_without_redial(self._dial_connections[url])
+    def _block_mdns_redial(self, name: str, url: str, conn: SendspinConnection) -> None:
+        survives_removal = conn.goodbye_reason in _NO_REDIAL_GOODBYE_REASONS
+        self._mdns_goodbye_blocks[name] = _MdnsGoodbyeBlock(url, survives_removal)
+
+    def _block_mdns_redial_if_closing(self, name: str, url: str) -> None:
+        """Block a client whose session is ending without a redial, before its dial task does."""
+        if not self._dial_closing_for_good(url) or url in self._redial_urls:
+            return
+        conn = self._dial_connections[url]
+        if _ended_without_redial(conn):
+            self._block_mdns_redial(name, url, conn)
+
+    def _clear_mdns_redial_limits(self, url: str) -> None:
+        """Let a dial of ``url`` reconnect as if mDNS had never limited it."""
+        self._mdns_goodbye_blocks = {
+            n: block for n, block in self._mdns_goodbye_blocks.items() if block.url != url
+        }
+        self._mdns_removed_urls.discard(url)
 
     def _handle_service_removed(self, name: str) -> None:
         url = self._mdns_client_urls.pop(name, None)
         if url is None:
             return
-        if not self._mdns_client_urls:
-            self._schedule_mdns_requery(_MDNS_REQUERY_FIRST_S)
-        self._mdns_goodbye_urls.discard(url)
-        # Keep the retry loop alive if a normal client still wants to be reached.
-        # mDNS can drop ahead of the device coming back, and the device may not
-        # re-announce until something else nudges it (router-side delay, ESP
-        # firmware that announces only on cold boot).
-        if not self._has_persistent_client_for_url(url):
+        if name not in self._mdns_goodbye_blocks:
+            self._block_mdns_redial_if_closing(name, url)
+        block = self._mdns_goodbye_blocks.get(name)
+        if block is not None and not block.survives_removal:
+            del self._mdns_goodbye_blocks[name]
+            block = None
+        persistent = self._has_persistent_client_for_url(url)
+        if persistent:
+            # Re-queries find a device that announces itself only at boot.
+            self._mdns_missing_clients[name] = url
+        conn = self._dial_connections.get(url)
+        if persistent and conn is not None and not conn._disconnecting:  # noqa: SLF001
+            self._mdns_removed_urls.add(url)
+        else:
             self.disconnect_from_client(url)
-        create_task(self._cleanup_retained_clients_for_removed_mdns_url(url))
+        if not self._mdns_client_urls or persistent:
+            self._schedule_mdns_requery(_MDNS_REQUERY_FIRST_S)
+        if block is None:
+            create_task(self._cleanup_retained_clients_for_removed_mdns_url(url))
 
     def _has_persistent_client_for_url(self, url: str) -> bool:
         for client_id, known_url in self._client_urls.items():
@@ -1582,7 +1753,7 @@ class SendspinServer:
         for client_id in client_ids:
             client = self._clients.get(client_id)
             # Only forget the URL for clients we're about to remove. Persistent
-            # clients keep the URL so the still-running retry task can reconnect.
+            # clients keep the URL for the reconnect once their service returns.
             if client is None or client.cleanup_on_mdns_removal:
                 self._client_urls.pop(client_id, None)
 
@@ -1604,7 +1775,7 @@ class SendspinServer:
             if self._mdns_browser is not None:
                 await self._mdns_browser.async_cancel()
             if self._mdns_service is not None:
-                await self._zc.async_unregister_service(self._mdns_service)
+                await (await self._zc.async_unregister_service(self._mdns_service))
         finally:
             await self._zc.async_close()
             self._zc = None

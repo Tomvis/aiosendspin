@@ -6,7 +6,7 @@ import asyncio
 import logging
 from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
-from dataclasses import replace
+from dataclasses import fields, replace
 
 from aiohttp import ClientSession, web
 
@@ -21,7 +21,6 @@ from aiosendspin.models.core import (
     StreamStartMessage,
 )
 from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
-from aiosendspin.models.source import ClientHelloSourceSupport
 from aiosendspin.models.types import (
     Activity,
     AudioCodec,
@@ -41,7 +40,7 @@ from aiosendspin.noise.driver import HandshakeAbortedError
 from aiosendspin.noise.keys import Identity
 from aiosendspin.noise.session import NoiseCipherSuite
 from aiosendspin.noise.trust_store import ClientPairingStore, ResolvedPsk
-from aiosendspin.util import create_task
+from aiosendspin.util import FRIENDLY_NAME_MAX_BYTES, create_task
 
 from .connection import DECODABLE_CODECS, UNSYNCED_PLAY_LEAD_US, SendspinConnection
 from .models import (
@@ -169,8 +168,6 @@ class SendspinClient:
     """Visualizer capabilities (only set if VISUALIZER role is supported)."""
     _visualizer_state: VisualizerStatePayload | None
     """Visualizer stream configuration reported via client/state."""
-    _source_support: ClientHelloSourceSupport | None
-    """Source capabilities."""
     _session: ClientSession | None
     """Optional aiohttp ClientSession for WebSocket connection."""
 
@@ -269,7 +266,6 @@ class SendspinClient:
         artwork_channels: Sequence[ArtworkChannel] | None = None,
         visualizer_support: ClientHelloVisualizerSupport | None = None,
         visualizer_state: VisualizerStatePayload | None = None,
-        source_support: ClientHelloSourceSupport | None = None,
         session: ClientSession | None = None,
         output_delay_ms: float = 0.0,
         required_lead_time_ms: float = 250.0,
@@ -286,6 +282,18 @@ class SendspinClient:
         self._client_id = identity.peer_id
         self._client_name = client_name
         self._device_info = device_info
+        hello_strings = {"name": client_name}
+        if device_info is not None:
+            hello_strings |= {
+                f"device_info.{f.name}": getattr(device_info, f.name) for f in fields(device_info)
+            }
+        for field, value in hello_strings.items():
+            if value is not None and len(value.encode()) > FRIENDLY_NAME_MAX_BYTES:
+                logger.warning(
+                    "Client %s is over %d bytes in UTF-8, servers get it truncated",
+                    field,
+                    FRIENDLY_NAME_MAX_BYTES,
+                )
         self._roles = list(roles)
         self._pairing_store = pairing_store
         self._pairing_support = pairing_support
@@ -326,12 +334,6 @@ class SendspinClient:
             self._visualizer_support = None
             self._visualizer_state = None
 
-        if Roles.SOURCE in self._roles:
-            if source_support is None:
-                raise ValueError("source_support is required when SOURCE role is specified")
-            self._source_support = source_support
-        else:
-            self._source_support = None
         self._session = session
         self._owns_session = session is None
         self._loop = asyncio.get_running_loop()
@@ -419,11 +421,6 @@ class SendspinClient:
     def visualizer_state(self) -> VisualizerStatePayload | None:
         """Visualizer stream configuration reported via client/state."""
         return self._visualizer_state
-
-    @property
-    def source_support(self) -> ClientHelloSourceSupport | None:
-        """Source capabilities."""
-        return self._source_support
 
     def create_source_capture(self, audio_format: SupportedAudioFormat) -> SourceCapture:
         """
@@ -751,11 +748,11 @@ class SendspinClient:
         return self._min_buffer_us / 1_000.0
 
     def set_min_buffer_ms(self, buffer_ms: float) -> None:
-        """Update the minimum ongoing buffer duration reported via client/state.
+        """Update the minimum ongoing buffer reported via client/state, clamped to 0-5000 ms.
 
         If changing frequently, the caller must debounce to only report sustained shifts.
         """
-        buffer_ms = max(0.0, min(30000.0, buffer_ms))
+        buffer_ms = max(0.0, min(5000.0, buffer_ms))
         buffer_us = round(buffer_ms * 1_000.0)
         if buffer_us == self._min_buffer_us:
             return

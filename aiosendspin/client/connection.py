@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import re
 import struct
 import time
 from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager, contextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, NoReturn
 
@@ -123,7 +124,12 @@ from aiosendspin.noise.pairing import (
 from aiosendspin.noise.pairing_code import format_pairing_code
 from aiosendspin.noise.trust_store import PskCategory, ResolvedPsk
 from aiosendspin.noise.wire import EncryptedWebSocket, QueuedEncryptedWebSocket
-from aiosendspin.util import WARN_INTERVAL_S, _peek_message_type
+from aiosendspin.util import (
+    FRIENDLY_NAME_MAX_BYTES,
+    WARN_INTERVAL_S,
+    _peek_message_type,
+    truncate_utf8,
+)
 
 from .models import AudioFormat, PCMFormat, ServerInfo
 from .time_sync import SendspinTimeFilter
@@ -183,6 +189,8 @@ _VISUALIZATION_BINARY_TYPES: frozenset[BinaryMessageType] = frozenset(
 
 # Binary message IDs the spec leaves to application-specific roles.
 _APPLICATION_BINARY_TYPES = range(192, 256)
+
+_GROUP_ID_RE = re.compile(r"[A-Za-z0-9_-]{43}")
 
 
 @dataclass(slots=True)
@@ -339,7 +347,7 @@ class SendspinConnection:
         self._reported_volume = client.initial_volume
         self._reported_muted = client.initial_muted
         self._reported_supported_commands: frozenset[PlayerCommand] = frozenset()
-        self._reported_source_signal: SignalState | None = None
+        self._reported_source_signal = SignalState.ABSENT
         self._selected_pairing: ActivatePairing | None = None
         self._pairing_index = 0
         self._pairing_attempt_in_progress = False
@@ -618,10 +626,10 @@ class SendspinConnection:
             ):
                 return GoodbyeReason.PAIRING_REQUIRED
             return GoodbyeReason.UNAUTHORIZED
-        self._activities = payload.activities
         source_dropped = (
             Roles.SOURCE.value in self._active_roles and Roles.SOURCE.value not in effective_roles
-        )
+        ) or (Activity.PLAYBACK in self._activities and Activity.PLAYBACK not in activities)
+        self._activities = payload.activities
         self._discard_removed_role_state(effective_roles)
         self._end_removed_role_streams(effective_roles)
         self._active_roles = effective_roles
@@ -630,7 +638,7 @@ class SendspinConnection:
         self._end_rehandshake_quiet_period()
         if source_dropped:
             self._source_start_authorized = False
-            if self._source_stream_active and self.connected:
+            if self.connected:
                 await self.send_client_stream_end()
         self._selected_pairing = payload.pairing
         await self._client.note_playback_activity(self)
@@ -767,20 +775,29 @@ class SendspinConnection:
                 await store.reset_pairing_rounds()
                 # The operator action is spent on lifting the hold-back.
                 self._client.close_pairing_window()
-            with self._attempt_in_progress():
-                await run_dynamic_pairing_code_client(
-                    ws,
-                    handshake_hash=self._handshake_hash,
-                    pairing_index=pairing_index,
-                    pairing_format=pairing_format,
-                    pairing_code_emitter=partial(
-                        self._emit_pairing_code, pairing_format=pairing_format
-                    ),
-                    server_id=self._server_id,
-                    store=store,
-                    on_finalize=self._end_cancellability,
-                    protected_psk_ids=self._client.protected_psk_ids,
-                )
+            try:
+                with self._attempt_in_progress():
+                    await run_dynamic_pairing_code_client(
+                        ws,
+                        handshake_hash=self._handshake_hash,
+                        pairing_index=pairing_index,
+                        pairing_format=pairing_format,
+                        pairing_code_emitter=partial(
+                            self._emit_pairing_code, pairing_format=pairing_format
+                        ),
+                        server_id=self._server_id,
+                        store=store,
+                        on_finalize=self._end_cancellability,
+                        protected_psk_ids=self._client.protected_psk_ids,
+                    )
+            finally:
+                # A window opened before or during an attempt that ends at the round limit does
+                # not lift the hold-back.
+                if (
+                    self._client.pairing_window_admits(self)
+                    and await store.is_pairing_round_limit_reached()
+                ):
+                    self._client.close_pairing_window()
         finally:
             self._end_cancellability()
             await self._emit_pairing_code(None, pairing_format=pairing_format)
@@ -1293,14 +1310,7 @@ class SendspinConnection:
             await self._send_bytes_locked(header + frame)
 
     async def send_source_signal(self, signal: SignalState) -> None:
-        """
-        Report source signal presence.
-
-        Raises RuntimeError unless the client advertised the ``line_sense`` feature.
-        """
-        support = self._client.source_support
-        if support is None or support.features is None or not support.features.line_sense:
-            raise RuntimeError("Source signal requires the line_sense feature")
+        """Report whether the source has input audio to offer."""
         self._ensure_source_authorized()
         self._reported_source_signal = signal
         if not self.is_time_synchronized():
@@ -1329,13 +1339,22 @@ class SendspinConnection:
             # DEPRECATED(spec-pr-177): remove in aiosendspin <version>
             # Player commands are declared in client/state, never in the hello.
             player_support = replace(player_support, supported_commands=None)
+        device_info = self._client.device_info
+        if device_info is not None:
+            device_info = replace(
+                device_info,
+                **{
+                    f.name: truncate_utf8(value, FRIENDLY_NAME_MAX_BYTES)
+                    for f in fields(device_info)
+                    if (value := getattr(device_info, f.name)) is not None
+                },
+            )
         payload = ClientHelloPayload(
-            name=self._client.client_name,
+            name=truncate_utf8(self._client.client_name, FRIENDLY_NAME_MAX_BYTES),
             supported_roles=[r.value for r in self._client.roles],
-            device_info=self._client.device_info,
+            device_info=device_info,
             player_support=player_support,
             visualizer_support=self._client.visualizer_support,
-            source_support=self._client.source_support,
             supported_pair_methods=await self._build_supported_pair_methods(),
             unpaired_access=UnpairedAccess(enabled=await self._unpaired_access_enabled()),
         )
@@ -1524,12 +1543,13 @@ class SendspinConnection:
             self._warn_dropped_binary("Unknown binary message type: %s", raw_type)
             return
 
+        playback = Activity.PLAYBACK in self._activities
         if message_type is BinaryMessageType.AUDIO_CHUNK:
-            role_active = self._stream_active
+            role_active = playback and self._stream_active
         elif message_type in _ARTWORK_BINARY_TYPES:
             role_active = self._artwork_stream_active
         elif message_type in _VISUALIZATION_BINARY_TYPES:
-            role_active = self._visualizer_stream_active
+            role_active = playback and self._visualizer_stream_active
         else:
             role_active = False
 
@@ -1648,6 +1668,12 @@ class SendspinConnection:
             await self._send_full_client_state()
 
     async def _handle_stream_start(self, message: StreamStartMessage) -> None:
+        if Activity.PLAYBACK not in self._activities and (
+            message.payload.player is not None or message.payload.visualizer is not None
+        ):
+            message = replace(
+                message, payload=replace(message.payload, player=None, visualizer=None)
+            )
         if message.payload.visualizer is not None:
             self._current_visualizer_config = message.payload.visualizer
             self._visualizer_stream_active = True
@@ -1763,6 +1789,9 @@ class SendspinConnection:
         self._client.notify_stream_end(ended)
 
     def _handle_group_update(self, payload: GroupUpdateServerPayload) -> None:
+        if payload.group_id is not None and not _GROUP_ID_RE.fullmatch(payload.group_id):
+            self._close_on_protocol_error("group/update group_id is not 43 base64url characters")
+            return
         self._group_state = payload
         self._client.notify_group_callback(payload)
 
@@ -1892,6 +1921,7 @@ class SendspinConnection:
                 or self._source_stream_active
                 or not self._wire_available()
                 or not self._is_role_active("source")
+                or Activity.PLAYBACK not in self._activities
             ):
                 return False
             self._source_start_authorized = True

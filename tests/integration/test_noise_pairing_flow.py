@@ -34,6 +34,7 @@ from aiosendspin.models.core import (
     ServerActivatePayload,
     ServerHelloMessage,
     ServerTimeMessage,
+    StreamStartMessage,
 )
 from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
 from aiosendspin.models.types import (
@@ -90,6 +91,7 @@ from aiosendspin.noise.trust_store import (
 from aiosendspin.noise.wire import EncryptedWebSocket
 from aiosendspin.server import connection as connection_module
 from aiosendspin.server import server as server_module
+from aiosendspin.server.audio import AudioFormat
 from aiosendspin.server.client import SendspinClient
 from aiosendspin.server.compliance import ClientComplianceError
 from aiosendspin.server.connection import SendspinConnection
@@ -263,8 +265,8 @@ async def test_transition_mode_accepts_legacy_client() -> None:
         assert isinstance(ServerMessage.from_json(msg.data), ServerHelloMessage)
 
 
-async def test_strict_server_closes_legacy_client_despite_transition_mode() -> None:
-    """Rejecting non-compliant clients overrides allow_unencrypted for a legacy client."""
+async def test_strict_server_refuses_legacy_client_despite_transition_mode() -> None:
+    """A strict server answers a legacy client/hello like a server without transition mode."""
     server = _make_server(
         InMemoryServerPairingStore(), allow_unencrypted=True, allow_noncompliant_clients=False
     )
@@ -274,6 +276,9 @@ async def test_strict_server_closes_legacy_client_despite_transition_mode() -> N
         session.ws_connect(url) as ws,
     ):
         await ws.send_str(_legacy_hello())
+        msg = await asyncio.wait_for(ws.receive(), timeout=5)
+        assert msg.type is WSMsgType.TEXT
+        assert ServerErrorMessage.from_json(msg.data).payload.reason is ServerErrorReason.MALFORMED
         msg = await asyncio.wait_for(ws.receive(), timeout=5)
         assert msg.type in (WSMsgType.CLOSE, WSMsgType.CLOSING, WSMsgType.CLOSED)
     assert server.get_client("legacy-client") is None
@@ -4004,6 +4009,103 @@ async def test_live_pairing_runs_alongside_playback() -> None:
             await client.disconnect()
 
 
+@pytest.mark.parametrize(
+    "trigger", ["start_before_pairing_activation", "start_mid_attempt", "join_playing_group"]
+)
+async def test_stream_started_during_pairing_waits_for_playback(trigger: str) -> None:  # noqa: PLR0915
+    """A stream reaching a pairing client sends player stream/start only with playback."""
+    server = _make_server(InMemoryServerPairingStore())
+    identity = Identity.generate()
+    other_identity = Identity.generate()
+    await server.trust_unpaired(identity.peer_id)
+    await server.trust_unpaired(other_identity.peer_id)
+    code: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+    fmt = AudioFormat(sample_rate=48000, bit_depth=16, channels=2)
+
+    async def display(pairing_code: str | None, **_kwargs: object) -> None:
+        if pairing_code is not None and not code.done():
+            code.set_result(pairing_code)
+
+    async with _serve(server) as url:
+        client = make_sdk_client(
+            identity=identity,
+            pairing_store=await _unpaired_enabled_store(),
+            client_name="c",
+            roles=[Roles.PLAYER],
+            player_support=_player_support(),
+            pairing_support=PairingSupport(pairing_code_display=display),
+        )
+        other = make_sdk_client(
+            identity=other_identity,
+            pairing_store=await _unpaired_enabled_store(),
+            client_name="d",
+            roles=[Roles.PLAYER],
+            player_support=_player_support(),
+        )
+        try:
+            await client.connect(url)
+            await other.connect(url)
+            conn = await _find_connection_by_client_id(server, identity.peer_id)
+            server_client = conn._client  # noqa: SLF001
+            assert server_client is not None
+            other_conn = await _find_connection_by_client_id(server, other_identity.peer_id)
+            assert other_conn._client is not None  # noqa: SLF001
+            other_group = other_conn._client.group  # noqa: SLF001
+            await _wait_until(client.is_time_synchronized)
+            await _wait_until(lambda: server_client.available)
+            sdk_conn = client._admitted_connection  # noqa: SLF001
+            assert sdk_conn is not None
+            player_starts_with_playback: list[bool] = []
+            handle_stream_start = sdk_conn._handle_stream_start  # noqa: SLF001
+
+            async def recording_stream_start(message: StreamStartMessage) -> None:
+                if message.payload.player is not None:
+                    player_starts_with_playback.append(Activity.PLAYBACK in sdk_conn.activities)
+                await handle_stream_start(message)
+
+            sdk_conn._handle_stream_start = recording_stream_start  # type: ignore[method-assign]  # noqa: SLF001
+
+            async def play() -> None:
+                group = other_group if trigger == "join_playing_group" else server_client.group
+                stream = group.start_stream()
+                for _ in range(10):
+                    stream.prepare_audio(bytes(4800), fmt)
+                    await stream.commit_audio()
+                if group is not server_client.group:
+                    await group.add_client(server_client)
+
+            rehandshake = conn._rehandshake_for_pairing_if_needed  # noqa: SLF001
+
+            async def play_then_rehandshake(transport: Any) -> bool:
+                await play()
+                return await rehandshake(transport)
+
+            if trigger == "start_before_pairing_activation":
+                conn._rehandshake_for_pairing_if_needed = play_then_rehandshake  # type: ignore[method-assign]  # noqa: SLF001
+
+            async def provide() -> str:
+                await _wait_until(lambda: Activity.PAIRING in client.activities)
+                if trigger != "start_before_pairing_activation":
+                    assert Activity.PLAYBACK not in client.activities
+                    await play()
+                    await asyncio.sleep(0.1)
+                return await code
+
+            await conn.initiate_pairing(
+                PairingAttempt(
+                    method=PairMethod.DYNAMIC_PAIRING_CODE,
+                    pairing_code_provider=provide,
+                    pairing_format=PairingCodeFormat.DIGITS,
+                )
+            )
+            await _await_paired_session(client)
+            await _wait_until(lambda: bool(player_starts_with_playback))
+            assert all(player_starts_with_playback)
+        finally:
+            await client.disconnect()
+            await other.disconnect()
+
+
 async def test_revoking_approval_mid_attempt_ends_pairing() -> None:
     """A revoked unpaired approval ends the attempt and withdraws playback and roles."""
     server = _make_server(InMemoryServerPairingStore())
@@ -4475,6 +4577,246 @@ async def test_pairing_psk_dial_pairs_the_token_client() -> None:
     finally:
         await sdk.disconnect()
         await server.close()
+
+
+@pytest.mark.parametrize("call", ["initiate_pairing", "connect", "connect_and_wait"])
+async def test_pairing_queued_on_a_connecting_dial_runs_on_it(
+    monkeypatch: pytest.MonkeyPatch, call: str
+) -> None:
+    """Pairing a known client whose dial is mid-handshake pairs on that connection."""
+    server_store = InMemoryServerPairingStore()
+    server = _make_server(server_store)
+    identity = Identity.generate()
+    client_store = InMemoryClientPairingStore()
+    pairing = generate_psk()
+    await client_store.set_pairing_psk(PairingPsk(psk_id=psk_id_for(pairing), psk=pairing))
+    attempt = PairingAttempt(
+        method=PairMethod.PAIRING_PSK, pairing_psk=pairing, client_id=identity.peer_id
+    )
+    in_hello = asyncio.Event()
+    release_hello = asyncio.Event()
+    reload_trusted_unpaired = SendspinConnection._reload_trusted_unpaired  # noqa: SLF001
+
+    async def gated_reload(self: SendspinConnection) -> None:
+        in_hello.set()
+        await release_hello.wait()
+        await reload_trusted_unpaired(self)
+
+    monkeypatch.setattr(SendspinConnection, "_reload_trusted_unpaired", gated_reload)
+    sdk = make_sdk_client(
+        identity=identity, pairing_store=client_store, client_name="c", roles=[Roles.CONTROLLER]
+    )
+    try:
+        async with _host_incoming_client(sdk) as url:
+            server.get_or_create_client(identity.peer_id)
+            server.register_client_url(identity.peer_id, url)
+            server.connect_to_client(url)
+            async with asyncio.timeout(5):
+                await in_hello.wait()
+            dialed = server._dial_connections[url]  # noqa: SLF001
+            if call == "initiate_pairing":
+                pairing_task = asyncio.create_task(
+                    server.initiate_pairing(identity.peer_id, attempt)
+                )
+                await asyncio.sleep(0)
+            elif call == "connect":
+                server.connect_to_client(url, pairing_attempt=attempt)
+            else:
+                await server.connect_to_client_and_wait(url, pairing_attempt=attempt)
+            release_hello.set()
+
+            if call == "initiate_pairing":
+                async with asyncio.timeout(5):
+                    await pairing_task
+            await _await_paired_session(sdk)
+            assert await server_store.record_by_client_id(identity.peer_id) is not None
+            assert server._dial_connections[url] is dialed  # noqa: SLF001
+            await sdk.disconnect()
+    finally:
+        await sdk.disconnect()
+        await server.close()
+
+
+@pytest.mark.parametrize("wait", [False, True])
+async def test_connect_with_pairing_runs_on_a_connected_client(wait: bool) -> None:  # noqa: FBT001
+    """A connect call carrying a pairing attempt for a connected client pairs without dialing."""
+    server_store = InMemoryServerPairingStore()
+    server = _make_server(server_store)
+    identity = Identity.generate()
+    client_store = InMemoryClientPairingStore()
+    pairing = generate_psk()
+    await client_store.set_pairing_psk(PairingPsk(psk_id=psk_id_for(pairing), psk=pairing))
+    attempt = PairingAttempt(
+        method=PairMethod.PAIRING_PSK, pairing_psk=pairing, client_id=identity.peer_id
+    )
+    other_address = "ws://127.0.0.1:9/sendspin"
+
+    async with _serve(server) as url:
+        sdk = make_sdk_client(
+            identity=identity, pairing_store=client_store, client_name="c", roles=[Roles.CONTROLLER]
+        )
+        try:
+            await sdk.connect(url)
+            await _find_connection_by_client_id(server, identity.peer_id)
+            if wait:
+                await server.connect_to_client_and_wait(other_address, pairing_attempt=attempt)
+            else:
+                server.connect_to_client(other_address, pairing_attempt=attempt)
+
+            assert other_address not in server._connection_tasks  # noqa: SLF001
+            await _await_long_term_record(client_store, server.id)
+            assert await server_store.record_by_client_id(identity.peer_id) is not None
+        finally:
+            await sdk.disconnect()
+
+
+async def test_connect_with_pairing_leaves_a_running_attempt_alone() -> None:
+    """A connect call with an attempt for a pairing client neither dials nor breaks its attempt."""
+    server = _make_server(InMemoryServerPairingStore())
+    identity = Identity.generate()
+    displayed = asyncio.Event()
+    never: asyncio.Future[str] = asyncio.get_running_loop().create_future()
+
+    async def display(pairing_code: str | None, **_kwargs: object) -> None:
+        if pairing_code is not None:
+            displayed.set()
+
+    async with _serve(server) as url:
+        sdk = make_sdk_client(
+            identity=identity,
+            pairing_store=InMemoryClientPairingStore(),
+            client_name="c",
+            roles=[Roles.CONTROLLER],
+            pairing_support=PairingSupport(pairing_code_display=display),
+        )
+        try:
+            await sdk.connect(url)
+            conn = await _find_connection_by_client_id(server, identity.peer_id)
+            running = asyncio.create_task(
+                server.initiate_pairing(
+                    identity.peer_id,
+                    PairingAttempt(
+                        method=PairMethod.DYNAMIC_PAIRING_CODE,
+                        pairing_code_provider=lambda: never,
+                        pairing_format=PairingCodeFormat.DIGITS,
+                    ),
+                )
+            )
+            async with asyncio.timeout(5):
+                await displayed.wait()
+            server.connect_to_client(
+                "ws://127.0.0.1:9/sendspin",
+                pairing_attempt=PairingAttempt(
+                    method=PairMethod.PAIRING_PSK,
+                    pairing_psk=generate_psk(),
+                    client_id=identity.peer_id,
+                ),
+            )
+            assert "ws://127.0.0.1:9/sendspin" not in server._connection_tasks  # noqa: SLF001
+            await asyncio.sleep(0.1)
+
+            assert not running.done()
+            client = server.get_client(identity.peer_id)
+            assert client is not None
+            assert client.connection is conn
+        finally:
+            never.cancel()
+            await sdk.disconnect()
+            with suppress(BaseException):
+                await running
+
+
+async def test_pairing_attempt_started_while_leaving_playback_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second attempt on a long-term session leaving playback for the first is refused."""
+    server_store = InMemoryServerPairingStore()
+    server = _make_server(server_store)
+    identity = Identity.generate()
+    client_store = InMemoryClientPairingStore()
+    await _seed_long_term(server, server_store, client_store, identity.peer_id)
+    quiescing = asyncio.Event()
+    release = asyncio.Event()
+    quiesce = SendspinConnection._quiesce_for_pairing  # noqa: SLF001
+
+    async def gated_quiesce(self: SendspinConnection) -> None:
+        quiescing.set()
+        await release.wait()
+        await quiesce(self)
+
+    monkeypatch.setattr(SendspinConnection, "_quiesce_for_pairing", gated_quiesce)
+
+    def attempt() -> PairingAttempt:
+        return PairingAttempt(
+            method=PairMethod.PAIRING_PSK, pairing_psk=generate_psk(), client_id=identity.peer_id
+        )
+
+    async with _serve(server) as url:
+        sdk = make_sdk_client(
+            identity=identity, pairing_store=client_store, client_name="c", roles=[Roles.CONTROLLER]
+        )
+        try:
+            await sdk.connect(url)
+            conn = await _find_connection_by_client_id(server, identity.peer_id)
+            first = asyncio.create_task(conn.initiate_pairing(attempt()))
+            async with asyncio.timeout(5):
+                await quiescing.wait()
+
+            with pytest.raises(PairingError, match="already in a pairing attempt"):
+                await conn.initiate_pairing(attempt())
+        finally:
+            release.set()
+            first.cancel()
+            with suppress(BaseException):
+                await first
+            await sdk.disconnect()
+
+
+async def test_pairing_attempt_started_during_the_final_rehandshake_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second attempt while a finalized one re-keys onto its record is refused."""
+    server = _make_server(InMemoryServerPairingStore())
+    identity = Identity.generate()
+    client_store = InMemoryClientPairingStore()
+    pairing = generate_psk()
+    await client_store.set_pairing_psk(PairingPsk(psk_id=psk_id_for(pairing), psk=pairing))
+    rekeying = asyncio.Event()
+    release = asyncio.Event()
+    rehandshake = SendspinConnection._rehandshake_to  # noqa: SLF001
+
+    async def gated_rehandshake(self: SendspinConnection, *args: Any) -> bool:
+        if self._pairing_attempt is None:
+            rekeying.set()
+            await release.wait()
+        return await rehandshake(self, *args)
+
+    monkeypatch.setattr(SendspinConnection, "_rehandshake_to", gated_rehandshake)
+
+    def attempt() -> PairingAttempt:
+        return PairingAttempt(
+            method=PairMethod.PAIRING_PSK, pairing_psk=pairing, client_id=identity.peer_id
+        )
+
+    async with _serve(server) as url:
+        sdk = make_sdk_client(
+            identity=identity, pairing_store=client_store, client_name="c", roles=[Roles.CONTROLLER]
+        )
+        try:
+            await sdk.connect(url)
+            conn = await _find_connection_by_client_id(server, identity.peer_id)
+            first = asyncio.create_task(conn.initiate_pairing(attempt()))
+            async with asyncio.timeout(5):
+                await rekeying.wait()
+
+            with pytest.raises(PairingError, match="already in a pairing attempt"):
+                await conn.initiate_pairing(attempt())
+            release.set()
+            async with asyncio.timeout(5):
+                await first
+        finally:
+            release.set()
+            await sdk.disconnect()
 
 
 async def test_pairing_psk_dial_without_the_client_psk_reconnects_onto_the_record(
@@ -4949,6 +5291,34 @@ async def test_forgetting_a_mismatched_client_reactivates_it_in_place() -> None:
             assert conn._roles_to_activate == ["controller@v1"]  # noqa: SLF001
             # Announced, not merely permitted: unpair awaits the re-activation.
             assert _server_active_role_count(server, identity.peer_id) == 1
+        finally:
+            await client.disconnect()
+
+
+async def test_unpair_unstages_the_clients_pairing_psk() -> None:
+    """Unpairing leaves no staged Pairing PSK that would let the client pair again."""
+    server_store = InMemoryServerPairingStore()
+    server = _make_server(server_store)
+    identity = Identity.generate()
+
+    async with _serve(server) as url:
+        client = make_sdk_client(
+            identity=identity,
+            pairing_store=await _unpaired_enabled_store(),
+            client_name="c",
+            roles=[Roles.CONTROLLER],
+        )
+        try:
+            await client.connect(url)
+            await _find_connection_by_client_id(server, identity.peer_id)
+            psk = generate_psk()
+            await server_store.stage_pairing_psk(
+                identity.peer_id, StagedPairingPsk(psk_id=psk_id_for(psk), psk=psk)
+            )
+
+            await server.unpair(identity.peer_id)
+
+            assert await server_store.staged_pairing_psk(identity.peer_id) is None
         finally:
             await client.disconnect()
 

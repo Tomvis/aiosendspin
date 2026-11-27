@@ -29,6 +29,7 @@ from aiosendspin.models.color import SessionUpdateColor
 from aiosendspin.models.controller import ControllerStatePayload
 from aiosendspin.models.core import (
     ActivatePairing,
+    DeviceInfo,
     ServerActivatePayload,
     ServerCommandPayload,
     ServerHelloPayload,
@@ -51,11 +52,7 @@ from aiosendspin.models.player import (
     SupportedAudioFormat,
     pack_player_audio_header,
 )
-from aiosendspin.models.source import (
-    ClientHelloSourceFeatures,
-    ClientHelloSourceSupport,
-    ServerHelloSourceSupport,
-)
+from aiosendspin.models.source import ServerHelloSourceSupport
 from aiosendspin.models.types import (
     Activity,
     ArtworkSource,
@@ -639,9 +636,6 @@ async def test_lapsed_source_role_ends_its_stream() -> None:
     connection = await _connection(
         PskCategory.SENTINEL,
         roles=[Roles.SOURCE],
-        source_support=ClientHelloSourceSupport(
-            features=ClientHelloSourceFeatures(line_sense=True)
-        ),
     )
     connection._active_roles = [Roles.SOURCE.value]  # noqa: SLF001
     connection._source_stream_active = True  # noqa: SLF001
@@ -800,6 +794,7 @@ async def test_artwork_binary_dropped_when_only_player_stream_active() -> None:
     client.add_artwork_listener(lambda channel, data: captured.append((channel, data)))
 
     connection = SendspinConnection(client)
+    connection._activities = [Activity.PLAYBACK]  # noqa: SLF001
     await connection._handle_stream_start(  # noqa: SLF001
         StreamStartMessage(payload=StreamStartPayload(player=_stream_start_player()))
     )
@@ -849,6 +844,7 @@ async def test_audio_binary_passes_raw_send_ahead(send_ahead: int) -> None:
     )
 
     connection = SendspinConnection(client)
+    connection._activities = [Activity.PLAYBACK]  # noqa: SLF001
     await connection._handle_stream_start(  # noqa: SLF001
         StreamStartMessage(payload=StreamStartPayload(player=_stream_start_player()))
     )
@@ -871,9 +867,11 @@ async def test_truncated_audio_binary_is_dropped() -> None:
     client.add_audio_chunk_listener(lambda _ts, data, _fmt, _send_ahead: captured.append(data))
 
     connection = SendspinConnection(client)
+    connection._activities = [Activity.PLAYBACK]  # noqa: SLF001
     await connection._handle_stream_start(  # noqa: SLF001
         StreamStartMessage(payload=StreamStartPayload(player=_stream_start_player()))
     )
+    assert connection._stream_active  # noqa: SLF001
     connection._handle_binary_message(  # noqa: SLF001
         pack_player_audio_header(123_456, 0)[:-1]
     )
@@ -895,6 +893,7 @@ async def test_visualizer_binary_dropped_when_only_player_stream_active() -> Non
     client.add_visualizer_listener(captured.append)
 
     connection = SendspinConnection(client)
+    connection._activities = [Activity.PLAYBACK]  # noqa: SLF001
     await connection._handle_stream_start(  # noqa: SLF001
         StreamStartMessage(payload=StreamStartPayload(player=_stream_start_player()))
     )
@@ -1273,6 +1272,26 @@ async def test_build_client_hello_omits_player_supported_commands() -> None:
     assert "supported_commands" not in hello["payload"]["player@v1_support"]
 
 
+async def test_build_client_hello_truncates_strings_at_a_character_boundary(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Name and device_info strings over 64 UTF-8 bytes are cut without splitting a character."""
+    long_text = "a" + "é" * 40
+    with caplog.at_level(logging.WARNING):
+        client = make_sdk_client(
+            client_name=long_text,
+            roles=[Roles.CONTROLLER],
+            device_info=DeviceInfo(product_name=long_text, manufacturer="Acme"),
+        )
+
+    hello = (await SendspinConnection(client)._build_client_hello()).payload  # noqa: SLF001
+
+    assert hello.name == "a" + "é" * 31
+    assert hello.device_info == DeviceInfo(product_name="a" + "é" * 31, manufacturer="Acme")
+    assert "Client name is over 64 bytes" in caplog.text
+    assert "Client device_info.product_name is over 64 bytes" in caplog.text
+
+
 @pytest.mark.parametrize(
     ("state_commands", "expected"),
     [(None, []), ([PlayerCommand.SET_OUTPUT_DELAY], ["set_output_delay"])],
@@ -1543,6 +1562,17 @@ async def test_output_delay_listener_fires_on_changes_only() -> None:
     assert client.output_delay_us == 0
 
 
+async def test_min_buffer_ms_is_clamped_to_spec_range() -> None:
+    """min_buffer_ms above 5000 reports 5000."""
+    client = make_sdk_client(
+        client_name="Test Client",
+        roles=[Roles.PLAYER],
+        player_support=_player_support(),
+        min_buffer_ms=9_000.0,
+    )
+    assert client.min_buffer_ms == 5_000.0
+
+
 async def test_server_command_without_player_only_notifies() -> None:
     """A server/command with no player sub-command leaves the delay unchanged but still notifies."""
     client = make_sdk_client(
@@ -1639,6 +1669,7 @@ async def _state_connection(
     connection._send_message = _capture  # type: ignore[method-assign]  # noqa: SLF001
     connection._time_filter = _FakeTimeFilter()  # type: ignore[assignment]  # noqa: SLF001
     connection._active_roles = active_roles  # noqa: SLF001
+    connection._activities = [Activity.PLAYBACK]  # noqa: SLF001
     connection._reader_loop = _idle  # type: ignore[method-assign]  # noqa: SLF001
     connection._time_sync_loop = _idle  # type: ignore[method-assign]  # noqa: SLF001
     return connection, sent
@@ -1733,49 +1764,20 @@ async def test_player_and_source_states_carry_source_object() -> None:
     connection, sent = await _state_connection(
         [Roles.PLAYER.value, Roles.SOURCE.value],
         roles=[Roles.PLAYER, Roles.SOURCE],
-        source_support=ClientHelloSourceSupport(),
     )
 
     await connection.start()
     await connection._handle_server_time(_SERVER_TIME, connection.now_us())  # noqa: SLF001
 
     assert [(state["available"], "player" in state, state.get("source")) for state in sent] == [
-        (False, True, {}),
-        (True, True, {}),
+        (False, True, {"signal": "absent"}),
+        (True, True, {"signal": "absent"}),
     ]
 
 
-@pytest.mark.parametrize(
-    "features",
-    [None, ClientHelloSourceFeatures(), ClientHelloSourceFeatures(line_sense=False)],
-)
-async def test_source_signal_requires_line_sense(
-    features: ClientHelloSourceFeatures | None,
-) -> None:
-    """A source that did not advertise line_sense cannot report a signal."""
-    connection, sent = await _state_connection(
-        [Roles.SOURCE.value],
-        roles=[Roles.SOURCE],
-        source_support=ClientHelloSourceSupport(features=features),
-    )
-    await connection._handle_server_time(_SERVER_TIME, connection.now_us())  # noqa: SLF001
-
-    with pytest.raises(RuntimeError, match="line_sense"):
-        await connection.send_source_signal(SignalState.PRESENT)
-    await connection.send_available(available=True)
-
-    assert [state["source"] for state in sent] == [{}, {}]
-
-
-async def test_source_signal_is_reported_with_line_sense() -> None:
-    """A source that advertised line_sense reports its signal in client/state."""
-    connection, sent = await _state_connection(
-        [Roles.SOURCE.value],
-        roles=[Roles.SOURCE],
-        source_support=ClientHelloSourceSupport(
-            features=ClientHelloSourceFeatures(line_sense=True)
-        ),
-    )
+async def test_source_signal_is_reported() -> None:
+    """A source reports its signal in client/state."""
+    connection, sent = await _state_connection([Roles.SOURCE.value], roles=[Roles.SOURCE])
     await connection._handle_server_time(_SERVER_TIME, connection.now_us())  # noqa: SLF001
 
     await connection.send_source_signal(SignalState.PRESENT)

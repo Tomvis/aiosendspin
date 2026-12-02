@@ -12,7 +12,7 @@ import pytest
 
 from aiosendspin.models.artwork import (
     ArtworkChannel,
-    ClientStateArtwork,
+    ArtworkStatePayload,
     StreamRequestFormatArtwork,
 )
 from aiosendspin.models.controller import ControllerCommandPayload
@@ -28,9 +28,8 @@ from aiosendspin.models.core import (
     StreamRequestFormatMessage,
     StreamRequestFormatPayload,
 )
-from aiosendspin.models.management import ManagementResultMessage, ManagementResultPayload
 from aiosendspin.models.player import PlayerStatePayload, StreamRequestFormatPlayer
-from aiosendspin.models.types import ArtworkSource, ManagementResult, MediaCommand, PlayerCommand
+from aiosendspin.models.types import ArtworkSource, MediaCommand, PlayerCommand
 from aiosendspin.models.visualizer import (
     ClientHelloVisualizerSupport,
     StreamRequestFormatVisualizer,
@@ -97,18 +96,6 @@ async def test_second_client_hello_is_flagged() -> None:
         timestamp_us=0,
     )
     client.flag_noncompliance.assert_called_once()
-
-
-@pytest.mark.asyncio
-async def test_unsolicited_management_result_is_flagged() -> None:
-    """A management/result with no request in flight is flagged as non-compliant."""
-    conn, client = _conn_with_client()
-    conn._management_waiter = None  # noqa: SLF001
-    await conn._handle_message(  # noqa: SLF001
-        ManagementResultMessage(payload=ManagementResultPayload(result=ManagementResult.OK)),
-        timestamp_us=0,
-    )
-    client.flag_noncompliance.assert_called_once_with("sent an unsolicited management/result")
 
 
 @pytest.mark.asyncio
@@ -412,7 +399,7 @@ async def test_client_state_objects_for_inactive_roles_are_ignored() -> None:
     payload = ClientStatePayload(
         available=True,
         player=PlayerStatePayload(),
-        artwork=ClientStateArtwork(channels=[ArtworkChannel(source=ArtworkSource.NONE)]),
+        artwork=ArtworkStatePayload(channels=[ArtworkChannel(source=ArtworkSource.NONE)]),
         visualizer=_VISUALIZER_STATE,
     )
     await conn._handle_message(ClientStateMessage(payload=payload), timestamp_us=0)  # noqa: SLF001

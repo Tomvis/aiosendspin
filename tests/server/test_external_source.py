@@ -18,7 +18,7 @@ from aiosendspin.models.controller import ControllerCommandPayload
 from aiosendspin.models.core import (
     ClientCommandPayload,
     ClientHelloPayload,
-    GroupUpdateServerMessage,
+    GroupUpdateMessage,
     StreamEndMessage,
 )
 from aiosendspin.models.player import ClientHelloPlayerSupport, SupportedAudioFormat
@@ -46,6 +46,7 @@ class _DummyServer:
     clock: LoopClock
     id: str = "srv"
     name: str = "server"
+    player_max_buffer_duration_ms: int = 30_000
     _clients: dict[str, SendspinClient] = dataclasses.field(default_factory=dict)
 
     def is_external_player(self, client_id: str) -> bool:  # noqa: ARG002
@@ -186,13 +187,13 @@ async def test_external_source_in_solo_group_stops_playback() -> None:
     player, _ = _make_client(server, "player-solo", supported_roles=[Roles.PLAYER.value])
     group = player.group
     group.start_stream()
-    assert group.state == PlaybackStateType.PLAYING
+    assert group.playback_state == PlaybackStateType.PLAYING
 
     await player.handle_availability_change(available=False)
 
     # Same solo group, now stopped.
     assert player.group is group
-    assert group.state == PlaybackStateType.STOPPED
+    assert group.playback_state == PlaybackStateType.STOPPED
     # No previous group recorded; we were already solo.
     assert player._previous_group_id is None  # noqa: SLF001
 
@@ -264,12 +265,12 @@ async def test_leave_moves_client_out_of_multi_group(monkeypatch: pytest.MonkeyP
 
     assert player_a.group is not shared_group
     assert player_a.group.clients == [player_a]
-    assert player_a.group.state == PlaybackStateType.STOPPED
+    assert player_a.group.playback_state == PlaybackStateType.STOPPED
     assert player_a._previous_group_id == shared_group.group_id  # noqa: SLF001
     assert player_a._leave_solo_group_id == player_a.group.group_id  # noqa: SLF001
     assert player_a.available is True
     assert hook_calls == []
-    assert any(isinstance(msg, GroupUpdateServerMessage) for msg in conn_a.sent_messages)
+    assert any(isinstance(msg, GroupUpdateMessage) for msg in conn_a.sent_messages)
     assert any(isinstance(msg, StreamEndMessage) for msg in conn_a.sent_messages)
 
 
@@ -291,7 +292,7 @@ async def test_leave_in_solo_group_stops_playback(monkeypatch: pytest.MonkeyPatc
     await player.handle_leave()
 
     assert player.group is group
-    assert group.state == PlaybackStateType.STOPPED
+    assert group.playback_state == PlaybackStateType.STOPPED
     assert player._previous_group_id is None  # noqa: SLF001
     assert player.available is True
     assert hook_calls == []

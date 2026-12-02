@@ -9,6 +9,7 @@ import struct
 import sys
 import threading
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from itertools import pairwise
 from typing import TYPE_CHECKING, Any
@@ -67,6 +68,7 @@ class _DummyServer:
     clock: Any
     id: str = "srv"
     name: str = "server"
+    player_max_buffer_duration_ms: int = 30_000
 
     def is_external_player(self, client_id: str) -> bool:  # noqa: ARG002
         return False
@@ -780,6 +782,10 @@ async def test_stop_resets_transformers_without_delivering_tail_frames(mock_loop
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
 
@@ -1153,6 +1159,10 @@ async def test_pcm_cache_catchup_for_uncached_codec() -> None:
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
 
@@ -1242,6 +1252,10 @@ async def test_non_main_pcm_catchup_does_not_anchor_to_far_channel_tail() -> Non
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
 
@@ -1327,6 +1341,10 @@ async def test_non_main_pcm_catchup_first_chunk_meets_send_ahead() -> None:
         @property
         def frame_duration_us(self) -> int:
             return 25_000
+
+        @property
+        def lookahead_us(self) -> int:
+            return 0
 
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
@@ -1430,6 +1448,10 @@ async def _setup_deep_buffer_catchup_join() -> tuple[PushStream, _DummyRole, int
         @property
         def frame_duration_us(self) -> int:
             return 25_000
+
+        @property
+        def lookahead_us(self) -> int:
+            return 0
 
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
@@ -1594,6 +1616,10 @@ async def test_late_joiner_shares_group_timeline() -> None:
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
 
@@ -1693,6 +1719,10 @@ async def test_second_joiner_during_catchup_gets_the_catchup_audio() -> None:
         @property
         def frame_duration_us(self) -> int:
             return self.frame_bytes * 1_000_000 // (48000 * 4)
+
+        @property
+        def lookahead_us(self) -> int:
+            return 0
 
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             self._buffer += pcm
@@ -1852,6 +1882,10 @@ async def test_main_join_with_established_resampler_backfills_near_now() -> None
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
 
@@ -1946,6 +1980,10 @@ async def test_non_main_join_without_cache_rebases_far_ahead_tail() -> None:
         @property
         def frame_duration_us(self) -> int:
             return 25_000
+
+        @property
+        def lookahead_us(self) -> int:
+            return 0
 
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
@@ -2060,6 +2098,10 @@ async def test_transform_dedup_uses_transform_key_not_instance(mock_loop: Any) -
         def frame_duration_us(self) -> int:
             return self._frame_duration_us
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             CountingTransformer.calls += 1
             return [(pcm, self._frame_duration_us)]
@@ -2122,6 +2164,10 @@ async def test_transform_key_separates_frame_duration(mock_loop: Any) -> None:
         def frame_duration_us(self) -> int:
             return self._frame_duration_us
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             CountingTransformer.calls += 1
             return [(pcm, self._frame_duration_us)]
@@ -2183,6 +2229,10 @@ async def test_long_gap_reset_is_handled_in_push_stream() -> None:
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
 
@@ -2238,6 +2288,10 @@ async def test_medium_gap_does_not_reset_transformer() -> None:
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
 
@@ -2289,6 +2343,10 @@ async def test_late_join_uses_cached_chunks_across_role_recreation(mock_loop: An
         @property
         def frame_duration_us(self) -> int:
             return 25_000
+
+        @property
+        def lookahead_us(self) -> int:
+            return 0
 
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
@@ -2391,6 +2449,10 @@ async def test_transform_key_separates_channels(mock_loop: Any) -> None:
         @property
         def frame_duration_us(self) -> int:
             return self._frame_duration_us
+
+        @property
+        def lookahead_us(self) -> int:
+            return 0
 
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             CountingTransformer.calls += 1
@@ -3629,6 +3691,10 @@ async def test_catchup_quantizer_does_not_share_live_cache(
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
 
@@ -3717,6 +3783,10 @@ async def test_replay_from_pcm_cache_overrides_established_resampler_skip() -> N
         @property
         def frame_duration_us(self) -> int:
             return 25_000
+
+        @property
+        def lookahead_us(self) -> int:
+            return 0
 
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
@@ -4664,6 +4734,10 @@ async def test_catchup_trims_overlapping_cached_chunk() -> None:
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, _ts: int, dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, dur)]
 
@@ -5133,6 +5207,10 @@ async def test_catchup_drain_advances_encoder_pending_to_live_tip() -> None:
         def frame_duration_us(self) -> int:
             return 25_000
 
+        @property
+        def lookahead_us(self) -> int:
+            return 0
+
         def process(self, pcm: bytes, ts: int, _dur: int) -> list[tuple[bytes, int]]:
             if self.pending_timestamp_us is None:
                 self.pending_timestamp_us = ts
@@ -5231,6 +5309,10 @@ async def test_catchup_mid_pass_format_change_keeps_chunks_ordered() -> None:
         @property
         def frame_duration_us(self) -> int:
             return 25_000
+
+        @property
+        def lookahead_us(self) -> int:
+            return 0
 
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
             return [(pcm, 25_000)]
@@ -6327,3 +6409,29 @@ async def test_clear_from_near_a_resampled_chunk_start(
         for previous, chunk in pairwise(received):
             gap_us = chunk.timestamp_us - previous.timestamp_us - previous.duration_us
             assert abs(gap_us) <= 2 * 1_000_000 / 44_100
+
+
+@pytest.mark.asyncio
+async def test_commit_is_not_delayed_by_a_saturated_default_executor() -> None:
+    """Application jobs filling the loop's default executor must not hold back encoding."""
+    loop = asyncio.get_running_loop()
+    default_executor = ThreadPoolExecutor(max_workers=2)
+    loop.set_default_executor(default_executor)
+    release = threading.Event()
+    blockers = [loop.run_in_executor(None, release.wait) for _ in range(4)]
+    try:
+        group = _DummyGroup(clients=[])
+        _, conn = _make_connected_player(loop, group, "p1", clock=LoopClock(loop))
+        stream = PushStream(loop=loop, clock=LoopClock(loop), group=group)
+        stream.prepare_audio(bytes(4800), AudioFormat(sample_rate=48000, bit_depth=16, channels=2))
+
+        loop.call_later(5.0, release.set)
+
+        await stream.commit_audio()
+
+        assert not release.is_set()
+        assert conn.sent_binary
+    finally:
+        release.set()
+        await asyncio.gather(*blockers)
+        default_executor.shutdown()

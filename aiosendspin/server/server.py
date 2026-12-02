@@ -33,8 +33,7 @@ from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZerocon
 
 from aiosendspin.clock import Clock, RawMonotonicClock
 from aiosendspin.models.core import ClientHelloPayload
-from aiosendspin.models.management import MANAGEMENT_DEPRECATION
-from aiosendspin.models.types import ConnectionReason, GoodbyeReason, PairMethod
+from aiosendspin.models.types import GoodbyeReason, PairMethod
 from aiosendspin.noise.driver import HandshakeAbortedError
 from aiosendspin.noise.keys import Identity
 from aiosendspin.noise.pairing import (
@@ -45,19 +44,12 @@ from aiosendspin.noise.pairing import (
     PairingError,
     PairingTimeoutError,
 )
-from aiosendspin.noise.trust_store import ServerPairingStore, TrustedUnpairedClient
-from aiosendspin.util import (
-    FRIENDLY_NAME_MAX_BYTES,
-    create_task,
-    get_local_ip,
-    truncate_utf8,
-    warn_deprecated,
-)
+from aiosendspin.noise.trust_store import ServerPairingStore, UnpairedApproval
+from aiosendspin.util import FRIENDLY_NAME_MAX_BYTES, create_task, get_local_ip, truncate_utf8
 
 from .client import SendspinClient
 from .connection import SendspinConnection
 from .group import SendspinGroup
-from .roles.visualizer.v1 import warn_pitch_deprecated
 
 logger = logging.getLogger(__name__)
 
@@ -179,7 +171,6 @@ class ExternalStreamStartRequest:
 
     client_id: str
     server: SendspinServer
-    connection_reason: ConnectionReason = ConnectionReason.PLAYBACK
 
 
 ExternalStreamStartCallback = Callable[[ExternalStreamStartRequest], None]
@@ -245,7 +236,7 @@ class SendspinServer:
     _pending_connections: set[SendspinConnection]
     """Incoming connections that have not finished their handshake/message loop yet."""
 
-    def __init__(  # noqa: PLR0915
+    def __init__(  # noqa: PLR0913, PLR0915
         self,
         loop: asyncio.AbstractEventLoop,
         identity: Identity,
@@ -257,6 +248,8 @@ class SendspinServer:
         allow_noncompliant_clients: bool = True,
         languages: Sequence[str] | None = None,
         clock: Clock | None = None,
+        player_max_buffer_duration_ms: int = 30_000,
+        artwork_max_side_px: int = 4096,
     ) -> None:
         """Initialize a Sendspin server instance.
 
@@ -278,10 +271,16 @@ class SendspinServer:
             languages: BCP 47 tags in descending operator preference, sent to clients
                 in server/hello, or None to declare none.
             clock: Clock source, or None for the default monotonic clock.
+            player_max_buffer_duration_ms: Maximum duration of audio, in milliseconds, the server
+                buffers ahead on each player, within the player's ``buffer_capacity``.
+            artwork_max_side_px: Largest width or height, in pixels, of the artwork the server
+                encodes. Larger artwork channels are scaled down to fit, keeping their aspect ratio.
 
         Raises:
             TypeError: If ``languages`` is a single string rather than a sequence of tags.
-            ValueError: If ``languages`` is empty or contains a blank tag.
+            ValueError: If ``languages`` is empty or contains a blank tag, or if
+                ``player_max_buffer_duration_ms`` is not positive, or if
+                ``artwork_max_side_px`` is below the 512 pixels the spec requires.
         """
         if languages is not None:
             if isinstance(languages, str):
@@ -293,6 +292,15 @@ class SendspinServer:
             if not all(tag.strip() for tag in languages):
                 msg = "languages must not contain a blank tag"
                 raise ValueError(msg)
+        if player_max_buffer_duration_ms <= 0:
+            msg = (
+                "player_max_buffer_duration_ms must be positive, "
+                f"got {player_max_buffer_duration_ms}"
+            )
+            raise ValueError(msg)
+        if artwork_max_side_px < 512:
+            msg = f"artwork_max_side_px must be at least 512, got {artwork_max_side_px}"
+            raise ValueError(msg)
         self._loop = loop
         self._identity = identity
         self._id = identity.peer_id
@@ -307,6 +315,8 @@ class SendspinServer:
         self._pairing_store = pairing_store
         self._allow_unencrypted = allow_unencrypted
         self._allow_noncompliant_clients = allow_noncompliant_clients
+        self._player_max_buffer_duration_ms = player_max_buffer_duration_ms
+        self._artwork_max_side_px = artwork_max_side_px
         if allow_unencrypted and not allow_noncompliant_clients:
             logger.warning(
                 "allow_unencrypted has no effect: allow_noncompliant_clients=False "
@@ -316,14 +326,6 @@ class SendspinServer:
 
         self._clients: dict[str, SendspinClient] = {}
         self._event_cbs: list[Callable[[SendspinServer, SendspinEvent], None]] = []
-        # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-        # Server-wide toggle for the deprecated visualizer `pitch` feature, which
-        # rides spec-reserved binary type 21. Off by default, which sheds pitch
-        # unless it is a client's only type. Only connections whose hello carried
-        # the pre-#195 visualizer stream configuration, on a server allowing
-        # non-compliant clients, can get pitch at all. Read by VisualizerV1Role
-        # when building its stream config.
-        self._visualizer_pitch_enabled: bool = False
 
         if client_session is None:
             self._client_session = ClientSession(loop=self._loop, timeout=ClientTimeout(total=30))
@@ -337,7 +339,7 @@ class SendspinServer:
         self._initial_connect_waiters: dict[str, list[asyncio.Future[None]]] = {}
         self._initial_connect_succeeded: set[str] = set()
         self._connection_options: dict[str, _ServerInitiatedConnectionOptions] = {}
-        self._connection_reasons: dict[str, ConnectionReason] = {}  # url → reason
+        self._playback_dials: set[str] = set()
         # Pairing intents handed to an already-running dial task, consumed on its next dial
         # or once its connection completes the handshake.
         self._pending_pairing_attempts: dict[str, PairingAttempt] = {}
@@ -415,6 +417,16 @@ class SendspinServer:
         return self._allow_noncompliant_clients
 
     @property
+    def player_max_buffer_duration_ms(self) -> int:
+        """Maximum duration of audio, in milliseconds, the server buffers ahead on each player."""
+        return self._player_max_buffer_duration_ms
+
+    @property
+    def artwork_max_side_px(self) -> int:
+        """Largest width or height, in pixels, of the artwork the server encodes."""
+        return self._artwork_max_side_px
+
+    @property
     def name(self) -> str:
         """Return the human-readable server name."""
         return self._name
@@ -451,39 +463,6 @@ class SendspinServer:
     def get_client(self, client_id: str) -> SendspinClient | None:
         """Get a persistent client device by id, if known."""
         return self._clients.get(client_id)
-
-    # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-    @property
-    def visualizer_pitch_enabled(self) -> bool:
-        """Whether visualizer roles compute the `pitch` feature (default False)."""
-        return self._visualizer_pitch_enabled
-
-    # DEPRECATED(spec-pr-86): remove in aiosendspin <version>
-    def set_visualizer_pitch_enabled(self, *, enabled: bool) -> None:
-        """Enable or disable the deprecated visualizer `pitch` feature server-wide.
-
-        `pitch` uses reserved binary type 21, which the spec forbids. Only legacy
-        connections, whose hello carried the pre-#195 visualizer stream
-        configuration, can receive it, and only while `allow_noncompliant_clients`
-        is True; this option has no effect on anyone else. Disabled, it drops
-        `pitch` from a legacy client's types unless `pitch` is the only type that
-        client requested, so it does not guarantee type 21 is never sent. Enabling
-        it logs a deprecation warning once per process. Pitch (YINFFT) is also the
-        heaviest per-frame visualizer computation, so leaving it off sheds that
-        cost on constrained hardware.
-        Toggling drops/adds `pitch` on live roles' negotiated types and re-emits
-        `stream/start`; new roles pick the setting up when they connect.
-        """
-        if enabled == self._visualizer_pitch_enabled:
-            return
-        if enabled:
-            warn_pitch_deprecated()
-        self._visualizer_pitch_enabled = enabled
-        for client in self._clients.values():
-            for role in client.active_roles:
-                refresh = getattr(role, "refresh_pitch_setting", None)
-                if callable(refresh):
-                    refresh()
 
     def get_or_create_client(self, client_id: str) -> SendspinClient:
         """Get or create a persistent client device by id."""
@@ -647,10 +626,8 @@ class SendspinServer:
         self,
         url: str,
         *,
-        connection_reason: ConnectionReason = ConnectionReason.DISCOVERY,
+        for_playback: bool = False,
         retry_initial_connection: bool = False,
-        # DEPRECATED(spec-pr-207): remove in aiosendspin <version>
-        retry_indefinitely: bool = False,  # noqa: ARG002
         pairing_attempt: PairingAttempt | None = None,
     ) -> None:
         """Start a background connection attempt to a client URL.
@@ -663,26 +640,21 @@ class SendspinServer:
         from a configured hostname/IP, port, and path, then pass
         retry_initial_connection=True to keep retrying until the client is reachable.
 
-        ``retry_indefinitely`` is deprecated and ignored: reconnection never gives up.
-
         ``pairing_attempt`` carries an operator-initiated pairing intent for this dial;
         when a dial task already exists it is queued for that task's next dial. When the
         attempt's client (its ``client_id``, or the client known at ``url``) is connected,
         the attempt runs on that connection instead and nothing is dialed. It is dropped when
         that connection is already in a pairing attempt.
 
-        A ``PLAYBACK`` reason applies to the next connection only. Later reconnects use
-        ``DISCOVERY``.
+        ``for_playback`` declares the playback activity on the next connection only. Later
+        reconnects declare activities from the client's live playback state.
         """
         if self._pair_on_existing_connection(url, pairing_attempt):
             return
-        # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-        if connection_reason is ConnectionReason.MANAGEMENT:
-            warn_deprecated("ConnectionReason.MANAGEMENT", MANAGEMENT_DEPRECATION)
         self._redial_if_closing(url)
         self._dial(
             url,
-            connection_reason=connection_reason,
+            for_playback=for_playback,
             retry_initial_connection=retry_initial_connection,
             pairing_attempt=pairing_attempt,
         )
@@ -691,13 +663,13 @@ class SendspinServer:
         self,
         url: str,
         *,
-        connection_reason: ConnectionReason,
+        for_playback: bool,
         retry_initial_connection: bool = False,
         pairing_attempt: PairingAttempt | None = None,
     ) -> None:
         self._clear_mdns_redial_limits(url)
         self._set_connection_options(url, retry_initial_connection=retry_initial_connection)
-        self._connection_reasons[url] = connection_reason
+        self._set_playback_dial(url, for_playback=for_playback)
         prev_task = self._connection_tasks.get(url)
         if prev_task is not None:
             if pairing_attempt is not None:
@@ -714,18 +686,15 @@ class SendspinServer:
         self,
         url: str,
         *,
-        connection_reason: ConnectionReason = ConnectionReason.DISCOVERY,
+        for_playback: bool = False,
         retry_initial_connection: bool = False,
-        # DEPRECATED(spec-pr-207): remove in aiosendspin <version>
-        retry_indefinitely: bool = False,  # noqa: ARG002
         pairing_attempt: PairingAttempt | None = None,
     ) -> None:
         """Connect to a client and wait for the initial connection attempt.
 
         With ``retry_initial_connection=True`` this waits until the client is reachable or
         the call is cancelled, so callers wanting a deadline must apply their own timeout.
-        ``retry_indefinitely`` is deprecated and ignored: reconnection never gives up.
-        A ``PLAYBACK`` reason applies to the next connection only, and a ``pairing_attempt``
+        ``for_playback`` applies to the next connection only, and a ``pairing_attempt``
         for a connected client runs on its connection, as in ``connect_to_client``.
 
         Raises:
@@ -739,15 +708,10 @@ class SendspinServer:
         self._redial_if_closing(url)
         self._clear_mdns_redial_limits(url)
         self._set_connection_options(url, retry_initial_connection=retry_initial_connection)
-        # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-        if connection_reason is ConnectionReason.MANAGEMENT:
-            warn_deprecated("ConnectionReason.MANAGEMENT", MANAGEMENT_DEPRECATION)
-        self._connection_reasons[url] = connection_reason
+        self._set_playback_dial(url, for_playback=for_playback)
         if url in self._initial_connect_succeeded:
             if pairing_attempt is not None:
-                self._dial(
-                    url, connection_reason=connection_reason, pairing_attempt=pairing_attempt
-                )
+                self._dial(url, for_playback=for_playback, pairing_attempt=pairing_attempt)
             return
 
         waiter: asyncio.Future[None] = self._loop.create_future()
@@ -969,26 +933,6 @@ class SendspinServer:
         """
         await self._connection_for(client_id).end_pairing()
 
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    def enable_management(self, client_id: str) -> SendspinConnection:
-        """Enable a management session on a connected client and return its connection.
-
-        Deprecated: the Sendspin spec no longer defines the management activity.
-        """
-        warn_deprecated("SendspinServer.enable_management", MANAGEMENT_DEPRECATION)
-        connection = self._connection_for(client_id)
-        connection._set_management(active=True)  # noqa: SLF001
-        return connection
-
-    # DEPRECATED(spec-pr-183): remove in aiosendspin <version>
-    def disable_management(self, client_id: str) -> None:
-        """End a client's management session, leaving any playback on the connection intact.
-
-        Deprecated: the Sendspin spec no longer defines the management activity.
-        """
-        warn_deprecated("SendspinServer.disable_management", MANAGEMENT_DEPRECATION)
-        self._connection_for(client_id)._set_management(active=False)  # noqa: SLF001
-
     async def unpair(self, client_id: str) -> None:
         """Drop the pairing with a connected client: remove our record and tell it to drop its own.
 
@@ -1001,10 +945,10 @@ class SendspinServer:
         connection.forget_credential_mismatch()
         # A Sentinel session ignores server/unpair and stays up, so re-announce what it may
         # now do; a long-term one closes on the message and never sees the activation.
-        await connection.refresh_trusted_unpaired()
+        await connection.refresh_unpaired_approval()
         connection.unpair()
 
-    async def trust_unpaired(
+    async def approve_unpaired(
         self, client_id: str, *, approved_roles: AbstractSet[str] | None = None
     ) -> None:
         """Approve ``client_id`` for unpaired playback, re-activating it if connected.
@@ -1012,24 +956,24 @@ class SendspinServer:
         ``approved_roles`` replaces the approved pairing-required families. ``None`` keeps them.
         """
         if approved_roles is None:
-            existing = await self.pairing_store.trusted_unpaired(client_id)
+            existing = await self.pairing_store.unpaired_approval(client_id)
             approved_roles = existing.approved_roles if existing is not None else frozenset()
-        await self.pairing_store.add_trusted_unpaired(
-            TrustedUnpairedClient(client_id=client_id, approved_roles=frozenset(approved_roles))
+        await self.pairing_store.add_unpaired_approval(
+            UnpairedApproval(client_id=client_id, approved_roles=frozenset(approved_roles))
         )
-        await self._refresh_trusted_unpaired(client_id)
+        await self._refresh_unpaired_approval(client_id)
 
-    async def untrust_unpaired(self, client_id: str) -> None:
+    async def revoke_unpaired(self, client_id: str) -> None:
         """Revoke ``client_id``'s unpaired-playback approval, re-activating it if connected."""
-        await self.pairing_store.remove_trusted_unpaired(client_id)
-        await self._refresh_trusted_unpaired(client_id)
+        await self.pairing_store.remove_unpaired_approval(client_id)
+        await self._refresh_unpaired_approval(client_id)
 
-    async def _refresh_trusted_unpaired(self, client_id: str) -> None:
+    async def _refresh_unpaired_approval(self, client_id: str) -> None:
         """Re-activate a connected client's roles after a trust change (no-op if offline)."""
         client = self.get_client(client_id)
         connection = client.connection if client is not None else None
         if connection is not None:
-            await connection.refresh_trusted_unpaired()
+            await connection.refresh_unpaired_approval()
 
     def _connection_for(self, client_id: str) -> SendspinConnection:
         """Return the connected client's connection, or raise if it is not connected."""
@@ -1053,14 +997,16 @@ class SendspinServer:
         """Return retry options for a server-initiated client URL."""
         return self._connection_options.get(url, _ServerInitiatedConnectionOptions())
 
-    def get_connection_reason(self, url: str) -> ConnectionReason:
-        """Get the connection reason for a URL (for use by SendspinConnection)."""
-        return self._connection_reasons.get(url, ConnectionReason.DISCOVERY)
+    def _set_playback_dial(self, url: str, *, for_playback: bool) -> None:
+        if for_playback:
+            self._playback_dials.add(url)
+        else:
+            self._playback_dials.discard(url)
 
-    def _consume_playback_reason(self, url: str) -> None:
-        """Downgrade a playback connection reason to discovery once a connection used it."""
-        if self._connection_reasons.get(url) is ConnectionReason.PLAYBACK:
-            self._connection_reasons[url] = ConnectionReason.DISCOVERY
+    def _pop_playback_dial(self, url: str) -> bool:
+        dialed = url in self._playback_dials
+        self._playback_dials.discard(url)
+        return dialed
 
     def register_client_url(self, client_id: str, url: str) -> None:
         """Record the URL used to connect to a client.
@@ -1107,7 +1053,7 @@ class SendspinServer:
         if url is None:
             return False
 
-        self.connect_to_client(url, connection_reason=ConnectionReason.PLAYBACK)
+        self.connect_to_client(url, for_playback=True)
         if timeout_s > 0:
             self._schedule_reclaim_timeout(client_id, timeout_s)
         else:
@@ -1144,7 +1090,7 @@ class SendspinServer:
     def disconnect_from_client(self, url: str) -> None:
         """Disconnect a server-initiated connection previously established via connect_to_client."""
         self._connection_options.pop(url, None)
-        self._connection_reasons.pop(url, None)
+        self._playback_dials.discard(url)
         self._initial_connect_succeeded.discard(url)
         connection_task = self._connection_tasks.pop(url, None)
         if connection_task is not None:
@@ -1390,7 +1336,7 @@ class SendspinServer:
             self._settle_pairing_attempt(pending_attempt, unused_error)
         self._initial_connect_succeeded.discard(url)
         self._connection_options.pop(url, None)
-        self._connection_reasons.pop(url, None)
+        self._playback_dials.discard(url)
 
     async def start_server(  # noqa: PLR0915
         self,
@@ -1666,7 +1612,7 @@ class SendspinServer:
                 url,
             )
         self._mdns_client_urls[name] = url
-        self._dial(url, connection_reason=self.get_connection_reason(url))
+        self._dial(url, for_playback=url in self._playback_dials)
 
     def _redial_moved_mdns_client(self, url: str) -> bool:
         """Dial a discovered client at its new address once ``url`` is no longer advertised."""
@@ -1688,7 +1634,7 @@ class SendspinServer:
             self._claim_client_url(client_id, new_url)
         self._dial(
             new_url,
-            connection_reason=self.get_connection_reason(url),
+            for_playback=url in self._playback_dials,
             retry_initial_connection=True,
         )
         return True

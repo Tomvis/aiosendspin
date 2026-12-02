@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 from aiohttp import ClientConnectionError, ClientWebSocketResponse
 
-from aiosendspin.models.types import ConnectionReason, GoodbyeReason, PairMethod
+from aiosendspin.models.types import GoodbyeReason, PairMethod
 from aiosendspin.noise.keys import Identity, generate_psk
 from aiosendspin.noise.pairing import PairingAttempt, PairingDialError, PairingError
 from aiosendspin.noise.trust_store import InMemoryServerPairingStore
@@ -510,29 +510,6 @@ async def test_reconnects_past_backoff_ceiling_without_giving_up(
 
     assert session.calls == max_attempts
     assert sleep_calls == [1.0, 2.0, 2.0, 2.0]
-
-
-# DEPRECATED(spec-pr-207): remove in aiosendspin <version>
-@pytest.mark.asyncio
-async def test_retry_indefinitely_keyword_is_accepted_and_ignored() -> None:
-    """The retired retry_indefinitely keyword is still accepted and has no effect."""
-    session = _FailingInitialConnectSession()
-    server = _make_server(session)
-    url = "ws://127.0.0.1:9999/sendspin"
-
-    with pytest.raises(ClientConnectionError):
-        await server.connect_to_client_and_wait(url, retry_indefinitely=True)
-    await _wait_for_connection_task_cleanup(server, url)
-
-    server.connect_to_client(url, retry_indefinitely=True)
-    await _wait_for_connection_task_cleanup(server, url)
-
-    assert session.calls == 2
-    assert url not in server._connection_tasks  # noqa: SLF001
-    assert not hasattr(
-        server._get_connection_options(url),  # noqa: SLF001
-        "retry_indefinitely",
-    )
 
 
 def test_should_retry_false_when_closing() -> None:
@@ -1190,9 +1167,7 @@ async def test_mdns_update_reconnect_decision(
 
     assert server._mdns_client_urls[service_name] == expected_url  # noqa: SLF001
     if expect_reconnect:
-        server._dial.assert_called_once_with(  # noqa: SLF001
-            expected_url, connection_reason=ConnectionReason.DISCOVERY
-        )
+        server._dial.assert_called_once_with(expected_url, for_playback=False)  # noqa: SLF001
     else:
         server._dial.assert_not_called()  # noqa: SLF001
 
@@ -1372,7 +1347,7 @@ async def test_dial_while_connection_closes_after_goodbye(
                     MagicMock(), service_type, service_name
                 )
             else:
-                server.connect_to_client(url, connection_reason=ConnectionReason.PLAYBACK)
+                server.connect_to_client(url, for_playback=True)
 
     monkeypatch.setattr("aiosendspin.server.server.SendspinConnection", _ClosingConnection)
 
@@ -1687,7 +1662,7 @@ async def test_playback_request_redials_retained_client(reason: GoodbyeReason) -
     client.detach_connection(reason)
 
     assert server.request_client_playback_connection("speaker")
-    assert server.get_connection_reason(url) is ConnectionReason.PLAYBACK
+    assert url in server._playback_dials  # noqa: SLF001
     server.disconnect_from_client(url)
     server._cancel_reclaim_timeout("speaker")  # noqa: SLF001
 
@@ -1715,7 +1690,7 @@ async def test_mdns_reannounce_keeps_pending_playback_reason(
         await server._handle_service_added(  # noqa: SLF001
             MagicMock(), "_sendspin._tcp.local.", service_name
         )
-        assert server.get_connection_reason(url) is ConnectionReason.PLAYBACK
+        assert url in server._playback_dials  # noqa: SLF001
     finally:
         connection_task.cancel()
         with suppress(asyncio.CancelledError):

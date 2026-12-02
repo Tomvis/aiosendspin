@@ -425,7 +425,7 @@ class SendspinClient:
 
         for group in all_groups:
             client_count = len(group.clients)
-            is_playing = group.state == PlaybackStateType.PLAYING
+            is_playing = group.playback_state == PlaybackStateType.PLAYING
             if client_count > 1 and is_playing:
                 if any(has_role_family("player", c.negotiated_role_ids) for c in group.clients):
                     multi_client_playing.append(group)
@@ -846,9 +846,7 @@ class SendspinClient:
         if group is not None and previous_group_name is not None:
             group._publish_if_name_changed(previous_group_name)  # noqa: SLF001
         if negotiated_roles is None:
-            self._negotiated_role_ids = negotiate_roles(
-                client_info.activatable_roles, strict=not self._server.allow_noncompliant_clients
-            )
+            self._negotiated_role_ids = negotiate_roles(client_info.activatable_roles)
         else:
             self._negotiated_role_ids = negotiated_roles
 

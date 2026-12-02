@@ -4,8 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from aiosendspin.models.metadata import Progress, SessionUpdateMetadata
-from aiosendspin.models.types import RepeatMode
+from aiosendspin.models.metadata import MetadataStatePayload, Progress
 from aiosendspin.util import truncate_utf8
 
 TEXT_MAX_BYTES = 255
@@ -39,12 +38,6 @@ class Metadata:
     """1-based position of the current media within the active queue."""
     total_tracks: int | None = None
     """Total number of tracks in the current queue."""
-    # DEPRECATED(spec-pr-175): remove in aiosendspin <version>
-    repeat: RepeatMode | None = None
-    """Ignored. Use `ControllerGroupRole.set_repeat` instead."""
-    # DEPRECATED(spec-pr-175): remove in aiosendspin <version>
-    shuffle: bool | None = None
-    """Ignored. Use `ControllerGroupRole.set_shuffle` instead."""
 
     # Progress fields:
     # A track_progress requires a playback_speed; progress is sent whenever both are set
@@ -140,8 +133,8 @@ class Metadata:
             progress = min(progress, self.track_duration)
         return progress
 
-    def snapshot_update(self, timestamp: int) -> SessionUpdateMetadata:
-        """Build a SessionUpdateMetadata carrying the full current state."""
+    def snapshot_update(self, timestamp: int) -> MetadataStatePayload:
+        """Build a MetadataStatePayload carrying the full current state."""
         progress = None
         if self.track_progress is not None and self.playback_speed is not None:
             progress = Progress(
@@ -153,7 +146,7 @@ class Metadata:
         if artwork_url is not None and len(artwork_url.encode()) > ARTWORK_URL_MAX_BYTES:
             # Leave out an over-long URL, since a truncated one would point nowhere.
             artwork_url = None
-        return SessionUpdateMetadata(
+        return MetadataStatePayload(
             timestamp=timestamp,
             title=_capped_text(self.title),
             artist=_capped_text(self.artist),

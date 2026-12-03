@@ -8,6 +8,7 @@ __all__ = [
     "AudioCodec",
     "BinaryHeader",
     "BinaryMessageType",
+    "ClientLevelCommand",
     "ClientMessage",
     "DeviceInfo",
     "MediaCommand",
@@ -17,6 +18,8 @@ __all__ = [
     "RepeatMode",
     "Roles",
     "ServerMessage",
+    "SourceCommand",
+    "SpeakerChannel",
     "UndefinedField",
     "artwork",
     "color",
@@ -50,6 +53,7 @@ from .core import DeviceInfo
 from .types import (
     AudioCodec,
     BinaryMessageType,
+    ClientLevelCommand,
     ClientMessage,
     MediaCommand,
     PictureFormat,
@@ -58,6 +62,8 @@ from .types import (
     RepeatMode,
     Roles,
     ServerMessage,
+    SourceCommand,
+    SpeakerChannel,
     UndefinedField,
     undefined_field,
 )

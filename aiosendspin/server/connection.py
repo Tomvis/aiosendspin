@@ -949,6 +949,15 @@ class SendspinConnection:
             return False
         return role in self._streaming_roles
 
+    def drop_queued_in_place_stream_start(self, role: str) -> int:
+        """Drop the role's unsent stream/starts for its running stream and return how many."""
+        queued = [item[2].json_message for item in self._role_queues.get(role, ())]
+        if role not in self._streaming_roles or any(
+            isinstance(message, StreamEndMessage) for message in (*queued, *self._priority_messages)
+        ):
+            return 0
+        return len(self._take_queued_messages(role, (StreamStartMessage,)))
+
     def _take_queued_messages(
         self, role: str, message_types: tuple[type[ServerMessage], ...]
     ) -> list[ServerMessage]:
@@ -1578,7 +1587,12 @@ class SendspinConnection:
         await self._reload_unpaired_approval()
 
         if self._client is None:
-            if self._url is not None and self._expected_client_id not in (None, client_id):
+            attach_id = (
+                self._server._client_id_for_key(client_id)  # noqa: SLF001
+                if self.is_encrypted
+                else client_id
+            )
+            if self._url is not None and self._expected_client_id not in (None, attach_id):
                 self._logger.info(
                     "Client at %s changed identity from %s", self._url, self._expected_client_id
                 )
@@ -1589,7 +1603,7 @@ class SendspinConnection:
                         PairingError("a different client answered at this address")
                     )
                     self._pairing_attempt = None
-            self._attach_new_client(client_id, client_info)
+            self._attach_new_client(attach_id, client_info)
         else:
             # DEPRECATED(spec-pr-287): remove in aiosendspin <version>
             # Hello re-sent over the same connection after an in-band re-handshake.
@@ -1780,10 +1794,12 @@ class SendspinConnection:
         """Whether an unauthenticated (legacy) hello may claim ``client_id``."""
         # A paired, pairing-staged, or approved unpaired client has proven it can
         # connect encrypted (its static key authenticated the Noise handshake);
-        # never admit it unencrypted (downgrade protection).
+        # never admit it unencrypted (downgrade protection). An external player with a
+        # bound key admits only connections authenticated as that key.
         store = self._server.pairing_store
         if (
-            await store.record_by_client_id(client_id) is not None
+            self._server.external_player_key(client_id) is not None
+            or await store.record_by_client_id(client_id) is not None
             or await store.staged_pairing_psk(client_id) is not None
             or await store.unpaired_approval(client_id) is not None
         ):
@@ -3752,6 +3768,10 @@ class SendspinConnection:
                 return
             if self.is_encrypted:
                 self._subscribe_activity_events()
+                # Catch up on playback that started while the initial server/activate went
+                # out, keeping the playback a `for_playback` dial declares before its group starts.
+                if Activity.PLAYBACK in self._desired_activities:
+                    self._refresh_activities()
             self._start_message_loops()
             if self.is_encrypted and self._url is not None and self._client is not None:
                 self._server._run_queued_pairing(self._url, self._client.client_id, self)  # noqa: SLF001

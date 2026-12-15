@@ -28,7 +28,11 @@ from aiosendspin.server.audio import (
 from aiosendspin.server.audio_transformers import TransformKey, normalize_options
 from aiosendspin.server.channels import MAIN_CHANNEL
 from aiosendspin.server.roles import AudioChunk
-from aiosendspin.server.roles.player.audio_transformers import PcmPassthrough
+from aiosendspin.server.roles.player.audio_transformers import (
+    FlacEncoder,
+    OpusEncoder,
+    PcmPassthrough,
+)
 from aiosendspin.util import create_task
 
 if TYPE_CHECKING:
@@ -55,10 +59,11 @@ DEFAULT_INITIAL_DELAY_US = 250_000  # 250ms
 ENCODER_CATCHUP_WARMUP_US = 120_000
 # Smallest lead before the output delay, so chunks are sent before their play time.
 MIN_LEAD_FLOOR_US = 50_000
-# Source audio encoded between yields while replaying the PCM cache. The cache holds
-# everything the producer has buffered ahead (tens of seconds), so encoding it in one
-# step would stall the loop and starve the live commit that keeps the timeline moving.
-_PCM_SEQUENCE_YIELD_INTERVAL_US = 500_000
+# Source audio encoded per worker call while replaying the PCM cache, and the most that is
+# encoded on the loop. The cache holds everything the producer has buffered ahead (tens of
+# seconds), so encoding it in one step would starve the live commit that keeps the timeline
+# moving.
+_PCM_SEQUENCE_SLICE_US = 500_000
 # Longest a stream's start waits for its members' first client/state.
 _FIRST_CLIENT_STATE_WAIT_S = 5.0
 # Dithering policy when reducing to 16-bit integer PCM.
@@ -67,6 +72,9 @@ _DITHER_METHOD_TRIANGULAR_HP = "triangular_hp"
 # timestamp before we discard the transformer's timeline. Normal codec buffering delays are
 # < 100ms. This threshold catches timeline jumps the transformer did not follow.
 _TRANSFORMER_DRIFT_THRESHOLD_US = 500_000  # 500ms
+# Largest PCM input a commit frames or buffers on the event loop. Larger input goes to a
+# worker thread.
+_LOOP_ENCODE_MAX_BYTES = 65_536
 # Input timestamp jumps up to this size are rounding and stay contiguous. Larger jumps
 # (timeline rebases, skipped commits) are followed by every resampler and transformer.
 _TIMELINE_JUMP_TOLERANCE_US = 1_000
@@ -807,6 +815,40 @@ def _quantize_float_pcm(
     return _resample_pcm_standalone(state, pcm_data, state.key.source_format, output_ts)
 
 
+def _encode_only_copies(
+    encode_tasks: dict[TransformKey, tuple[AudioTransformer | None, bytes, int, int]],
+    last_input_end_us: dict[TransformKey, int],
+) -> bool:
+    """Return True when encoding these tasks copies a small amount of PCM and nothing else."""
+    pcm_bytes = 0
+    for tkey, (transformer, pcm_data, output_ts, _duration_us) in encode_tasks.items():
+        pcm_bytes += len(pcm_data)
+        if transformer is None or type(transformer) is PcmPassthrough:
+            continue
+        # A transformer class from the application always runs on a worker thread.
+        if not (type(transformer) is FlacEncoder or type(transformer) is OpusEncoder):
+            return False
+        # A jump in the input timeline can reset the encoder, which then opens its codec again.
+        input_end_us = last_input_end_us.get(tkey)
+        if input_end_us is None or abs(output_ts - input_end_us) > _TIMELINE_JUMP_TOLERANCE_US:
+            return False
+        if not transformer._only_buffers(len(pcm_data)):  # noqa: SLF001
+            return False
+    return pcm_bytes <= _LOOP_ENCODE_MAX_BYTES
+
+
+def _quantize_resampled(
+    tasks: list[tuple[_ResamplerState, _ResampledPCM]],
+) -> list[_ResampledPCM]:
+    """Convert each float PCM block to integer PCM with its quantizer."""
+    return [
+        _resample_pcm_standalone(
+            quantizer, pcm.pcm_data, quantizer.key.source_format, pcm.output_start_ts
+        )
+        for quantizer, pcm in tasks
+    ]
+
+
 def _processing_format_for_roles(
     source_format: AudioFormat,
     *,
@@ -990,6 +1032,8 @@ class PushStream:
         # Roles waiting on each catch-up, with the late-join target of roles that joined it mid-run.
         self._catchup_roles: dict[TransformKey, dict[Role, int | None]] = {}
         self._catchup_tasks: dict[TransformKey, asyncio.Task[None]] = {}
+        # Encoder each catch-up started with, which a role that moved channels no longer reports.
+        self._catchup_encoders: dict[TransformKey, AudioTransformer | None] = {}
         # Set whenever a new PCM chunk lands in `_pcm_chunk_cache`. Catch-up tasks
         # await this so they keep up with quick commits.
         self._pcm_cache_signal: asyncio.Event | None = None
@@ -999,7 +1043,7 @@ class PushStream:
         self._transform_last_input_end_us: dict[TransformKey, int] = {}
         # Sum of the input timeline jumps each transformer has followed, per TransformKey.
         self._transform_ts_offset_us: dict[TransformKey, int] = {}
-        # Live encoding runs on a worker thread. Transformer resets from the loop
+        # Live encoding can run on a worker thread. Transformer resets from the loop
         # take this lock so a reset never interleaves with an in-progress encode.
         self._transformer_lock = threading.Lock()
         # Overlapping commit_audio() calls run their DSP one at a time, in the order they
@@ -1080,16 +1124,21 @@ class PushStream:
 
     def _get_audio_roles(self) -> list[tuple[SendspinClient, Role]]:
         """Get all roles that need audio from connected/warm/cold-opted-in clients."""
-        result: list[tuple[SendspinClient, Role]] = []
+        return [(client, role) for client, role, _req in self._scan_audio_roles()]
+
+    def _scan_audio_roles(self) -> list[tuple[SendspinClient, Role, AudioRequirements]]:
+        """Return `_get_audio_roles()` with each role's requirements, valid until the next await."""
+        result: list[tuple[SendspinClient, Role, AudioRequirements]] = []
         for client in self._group.clients:
             for role in client.active_roles:
-                if role.get_audio_requirements() is None:
+                req = role.get_audio_requirements()
+                if req is None:
                     continue
                 if role in self._pending_join_roles:
                     continue
                 if not self._role_in_audio_pipeline(client, role):
                     continue
-                result.append((client, role))
+                result.append((client, role, req))
         return result
 
     def _get_warm_reattached_audio_roles(self) -> list[tuple[SendspinClient, Role]]:
@@ -1106,14 +1155,13 @@ class PushStream:
             )
         ]
 
-    def _max_active_output_delay_us(self) -> int:
-        """Return the largest output delay among active audio roles."""
-        roles = self._get_audio_roles()
-        if not roles:
-            return 0
-        return max(role.get_output_delay_us() for _, role in roles)
-
-    def _role_send_ahead_us(self, role: Role, *, include_hold_back: bool = True) -> int:
+    def _role_send_ahead_us(
+        self,
+        role: Role,
+        *,
+        include_hold_back: bool = True,
+        req: AudioRequirements | None = None,
+    ) -> int:
         """Per-role send-ahead floor.
 
         Both cases floor at min_buffer + hold_back + output_delay. Buffered streams extend the
@@ -1124,23 +1172,27 @@ class PushStream:
         """
         min_buffer_us = role.get_min_buffer_us()
         if include_hold_back:
-            min_buffer_us += self._role_hold_back_us(role)
+            min_buffer_us += self._role_hold_back_us(role, req)
         output_delay_us = role.get_output_delay_us()
         if self._is_live:
             return max(min_buffer_us, MIN_LEAD_FLOOR_US) + output_delay_us
         lead_us = max(min_buffer_us, role.get_required_lead_time_us(), MIN_LEAD_FLOOR_US)
         return lead_us + output_delay_us
 
-    def _min_send_ahead_us(self) -> int:
+    def _min_send_ahead_us(
+        self, audio_roles: list[tuple[SendspinClient, Role, AudioRequirements]] | None = None
+    ) -> int:
         """Return the common send-ahead floor across active audio roles."""
-        roles = self._get_audio_roles()
-        if not roles:
+        if audio_roles is None:
+            audio_roles = self._scan_audio_roles()
+        if not audio_roles:
             return DEFAULT_INITIAL_DELAY_US
-        return max(self._role_send_ahead_us(role) for _, role in roles)
+        return max(self._role_send_ahead_us(role, req=req) for _client, role, req in audio_roles)
 
-    def _role_hold_back_us(self, role: Role) -> int:
+    def _role_hold_back_us(self, role: Role, req: AudioRequirements | None = None) -> int:
         """Return how much audio the role's resampler and encoder can hold back between commits."""
-        req = role.get_audio_requirements()
+        if req is None:
+            req = role.get_audio_requirements()
         if req is None:
             return 0
         hold_back_us = req.transformer.frame_duration_us if req.transformer is not None else 0
@@ -1212,7 +1264,8 @@ class PushStream:
         """
         if not self._channel_timing:
             return
-        active_channels = self._get_active_audio_channels()
+        audio_roles = self._scan_audio_roles()
+        active_channels = self._get_active_audio_channels(audio_roles)
         active_timings = [t for ch, t in self._channel_timing.items() if ch in active_channels]
         if not active_timings:
             # Fall back to all channel timings when no audio roles are active yet
@@ -1225,7 +1278,9 @@ class PushStream:
         max_timing_us = max(active_timings)
         now_us = self._clock.now_us()
         ahead_us = max_timing_us - now_us
-        effective_limit_us = max_buffer_us + self._max_active_output_delay_us()
+        effective_limit_us = max_buffer_us + max(
+            (role.get_output_delay_us() for _client, role, _req in audio_roles), default=0
+        )
         if ahead_us > effective_limit_us:
             await asyncio.sleep(min((ahead_us - effective_limit_us) / 1_000_000, 1.0))
 
@@ -1454,9 +1509,18 @@ class PushStream:
             durations_us = self._calculate_channel_durations(prepared)
             self._warn_duration_misalignment(durations_us)
 
+            # No await separates the timeline steps below, so one scan serves them all.
+            # The clock is read before the scan, whose duration must not move the timeline.
+            now_us = self._clock.now_us()
+            audio_roles = self._scan_audio_roles()
+            active_channels = self._get_active_audio_channels(audio_roles)
+
             # Capture play_start_us for each channel
             channel_play_start = self._resolve_channel_play_start(
                 prepared,
+                audio_roles,
+                active_channels,
+                now_us=now_us,
                 play_start_us=play_start_us,
             )
 
@@ -1480,7 +1544,7 @@ class PushStream:
             reference_duration_us = max(durations_us.values(), default=0)
             if reference_duration_us > 0:
                 base_start_us = min(channel_play_start.values())
-                for channel_id in self._get_active_audio_channels():
+                for channel_id in active_channels:
                     if channel_id in prepared:
                         continue
                     if channel_id not in self._channel_timing:
@@ -1538,19 +1602,27 @@ class PushStream:
         if self._commit_in_flight:
             return
         if self._pending_join_roles:
-            pending = list(self._pending_join_roles)
-            self._pending_join_roles.clear()
-            for role in pending:
+            # The first joiner sets how far back the shared replay can go.
+            for role in sorted(self._pending_join_roles, key=self._deferred_join_order):
                 self._do_role_join(role)
         for waiter in self._idle_waiters:
             if not waiter.done():
                 waiter.set_result(None)
         self._idle_waiters.clear()
 
+    def _deferred_join_order(self, role: Role) -> tuple[int, int]:
+        req = role.get_audio_requirements()
+        if req is None:
+            return (0, 0)
+        return self._catchup_timestamps(role, req.channel_id or MAIN_CHANNEL, req.transformer)
+
     def _resolve_channel_play_start(
         self,
         prepared: dict[UUID, tuple[bytes, AudioFormat]],
+        audio_roles: list[tuple[SendspinClient, Role, AudioRequirements]],
+        active_channels: set[UUID],
         *,
+        now_us: int,
         play_start_us: int | None,
     ) -> dict[UUID, int]:
         """Resolve play-start timestamp per prepared channel and initialize timing."""
@@ -1566,12 +1638,11 @@ class PushStream:
             return channel_play_start
 
         # Auto-calculate mode (existing behavior).
-        now_us = self._clock.now_us()
-        target_min_us = now_us + self._min_send_ahead_us()
+        target_min_us = now_us + self._min_send_ahead_us(audio_roles)
         # Limit timeline sharing/rebase inputs to channels participating in this commit
         # (active subscribers + prepared payloads). This excludes stale timing entries
         # from inactive channels.
-        active_or_prepared_channels = self._get_active_audio_channels() | set(prepared)
+        active_or_prepared_channels = active_channels | set(prepared)
         for channel_id in prepared:
             if channel_id not in self._channel_timing:
                 shared_candidates = [
@@ -1732,6 +1803,8 @@ class PushStream:
                     self._role_chunk_cache[cache_key].extend(cached_chunks)
                 # Yield so historical injection doesn't starve the event loop.
                 await asyncio.sleep(0)
+                if not self._is_generation_active(commit_generation):
+                    return
             self._channels_with_committed_audio.add(channel_id)
 
     def _advance_channel_timing(self, channel_id: UUID, sample_count: int, sample_rate: int) -> int:
@@ -1789,11 +1862,12 @@ class PushStream:
         ] = defaultdict(list)
 
         # Encode reattached roles without delivering to them, so their late-join replay has no hole.
-        for client, role in [*self._get_audio_roles(), *self._get_warm_reattached_audio_roles()]:
-            req = role.get_audio_requirements()
-            if req is None:
-                continue
-
+        reattached = [
+            (client, role, req)
+            for client, role in self._get_warm_reattached_audio_roles()
+            if (req := role.get_audio_requirements()) is not None
+        ]
+        for client, role, req in [*self._scan_audio_roles(), *reattached]:
             channel_id = req.channel_id or MAIN_CHANNEL
             if channel_id not in prepared:
                 continue
@@ -1803,15 +1877,13 @@ class PushStream:
 
         return roles_by_pcm
 
-    def _get_active_audio_channels(self) -> set[UUID]:
+    def _get_active_audio_channels(
+        self, audio_roles: list[tuple[SendspinClient, Role, AudioRequirements]] | None = None
+    ) -> set[UUID]:
         """Return channels currently used by connected audio roles."""
-        channels: set[UUID] = set()
-        for _client, role in self._get_audio_roles():
-            req = role.get_audio_requirements()
-            if req is None:
-                continue
-            channels.add(req.channel_id or MAIN_CHANNEL)
-        return channels
+        if audio_roles is None:
+            audio_roles = self._scan_audio_roles()
+        return {req.channel_id or MAIN_CHANNEL for _client, _role, req in audio_roles}
 
     async def _resample_for_roles(
         self,
@@ -1825,9 +1897,9 @@ class PushStream:
     ) -> dict[tuple[UUID, int, int, int], _ResampledPCM]:
         """Resample PCM once per unique PCM key. Returns (channel, rate, depth, ch) -> (pcm, ts).
 
-        Cache lookups stay on the loop thread; only the resample itself runs on a
-        worker thread, one call at a time, so no resampler state is ever driven
-        from two threads at once.
+        Cache lookups stay on the loop thread. Only a resample that changes the audio or
+        expands a large packed 24-bit input runs on a worker thread, one call at a time,
+        so no resampler state is ever driven from two threads at once.
         """
         if not roles_by_pcm:
             return {}
@@ -1879,12 +1951,20 @@ class PushStream:
                 continue
             unconsumed_pcm, unconsumed_ts = unconsumed
 
-            resampled = await _run_off_loop(
-                _resample_pcm_standalone, state, unconsumed_pcm, source_format, unconsumed_ts
-            )
-            if not self._is_generation_active(commit_generation):
-                # clear() emptied the cache while we were off-loop; do not repopulate it.
-                return results
+            # A pass-through returns its input, except that it expands packed 24-bit PCM.
+            if state.is_passthrough and (
+                source_format.bit_depth != 24 or len(unconsumed_pcm) <= _LOOP_ENCODE_MAX_BYTES
+            ):
+                resampled = _resample_pcm_standalone(
+                    state, unconsumed_pcm, source_format, unconsumed_ts
+                )
+            else:
+                resampled = await _run_off_loop(
+                    _resample_pcm_standalone, state, unconsumed_pcm, source_format, unconsumed_ts
+                )
+                if not self._is_generation_active(commit_generation):
+                    # clear() emptied the cache while we were off-loop; do not repopulate it.
+                    return results
             shared_results_by_resampler[resampler_key] = resampled
             results[pcm_key] = resampled
         return results
@@ -2032,7 +2112,7 @@ class PushStream:
         encode_tasks: dict[TransformKey, tuple[AudioTransformer | None, bytes, int, int]],
         commit_generation: int | None,
     ) -> dict[TransformKey, list[tuple[bytes, int, int]]]:
-        """Encode every pending TransformKey. Runs on a worker thread."""
+        """Encode every pending TransformKey. Runs on a worker thread unless it only copies."""
         transformed: dict[TransformKey, list[tuple[bytes, int, int]]] = {}
         with self._transformer_lock:
             # stop()/clear() bump the generation before they take this lock, so a
@@ -2050,6 +2130,39 @@ class PushStream:
                 )
         return transformed
 
+    async def _quantize_for_roles(
+        self,
+        roles_by_pcm: dict[
+            tuple[UUID, int, int, int], list[tuple[SendspinClient, Role, AudioRequirements]]
+        ],
+        resampled_pcm: dict[tuple[UUID, int, int, int], _ResampledPCM],
+    ) -> dict[tuple[UUID, int, int, int], _ResampledPCM]:
+        """Return `resampled_pcm` with float PCM quantized to each key's integer format."""
+        # Quantize float PCM once per pcm_key — all TransformKeys sharing this
+        # pcm_key produce the same quantizer _ResamplerKey. Using the quantizer's
+        # output_start_ts and sample_count ensures downstream timestamps reflect
+        # any buffering or trimming introduced by the quantizer graph.
+        float_keys = [
+            pcm_key for pcm_key in roles_by_pcm if resampled_pcm[pcm_key].sample_type == "float"
+        ]
+        if not float_keys:
+            return resampled_pcm
+        tasks = [
+            (
+                _quantizer_state(
+                    channel_id=channel_id,
+                    sample_rate=rate,
+                    channels=channels,
+                    target_bit_depth=depth,
+                    resampler_cache=self._resamplers,
+                ),
+                resampled_pcm[channel_id, rate, depth, channels],
+            )
+            for channel_id, rate, depth, channels in float_keys
+        ]
+        quantized = await _run_off_loop(_quantize_resampled, tasks)
+        return {**resampled_pcm, **dict(zip(float_keys, quantized, strict=True))}
+
     async def _transform_and_deliver(
         self,
         roles_by_pcm: dict[
@@ -2061,8 +2174,13 @@ class PushStream:
     ) -> dict[TransformKey, list[CachedChunk]]:
         """Transform PCM, deliver live chunks to roles, and return cache results.
 
-        Quantization and encoding run on a worker thread; delivery stays on the loop.
+        Quantization runs on a worker thread, and so does encoding unless it only buffers
+        or frames PCM. Delivery stays on the loop.
         """
+        resampled_pcm = await self._quantize_for_roles(roles_by_pcm, resampled_pcm)
+        if not self._is_generation_active(commit_generation):
+            return {}
+
         # Collect unique encoding tasks: tkey -> (transformer, pcm_data, output_ts, duration_us)
         encode_tasks: dict[TransformKey, tuple[AudioTransformer | None, bytes, int, int]] = {}
         roles_by_transform: defaultdict[TransformKey, list[Role]] = defaultdict(list)
@@ -2075,33 +2193,6 @@ class PushStream:
             duration_us = int(resampled.sample_count * 1_000_000 / rate) if rate > 0 else 0
             sample_count = resampled.sample_count
             needs_s32_to_s24_conversion = resampled.needs_s32_to_s24_conversion
-
-            # Quantize float PCM once per pcm_key — all TransformKeys sharing this
-            # pcm_key produce the same quantizer _ResamplerKey. Using the quantizer's
-            # output_start_ts and sample_count ensures downstream timestamps reflect
-            # any buffering or trimming introduced by the quantizer graph.
-            if resampled.sample_type == "float":
-                quantizer = _quantizer_state(
-                    channel_id=channel_id,
-                    sample_rate=rate,
-                    channels=_channels,
-                    target_bit_depth=depth,
-                    resampler_cache=self._resamplers,
-                )
-                edge_quantized = await _run_off_loop(
-                    _resample_pcm_standalone,
-                    quantizer,
-                    pcm_data,
-                    quantizer.key.source_format,
-                    output_ts,
-                )
-                if not self._is_generation_active(commit_generation):
-                    return {}
-                pcm_data = edge_quantized.pcm_data
-                output_ts = edge_quantized.output_start_ts
-                duration_us = int(edge_quantized.sample_count * 1_000_000 / rate) if rate > 0 else 0
-                sample_count = edge_quantized.sample_count
-                needs_s32_to_s24_conversion = edge_quantized.needs_s32_to_s24_conversion
 
             grouped_by_key: defaultdict[
                 TransformKey, list[tuple[SendspinClient, Role, AudioRequirements]]
@@ -2137,14 +2228,17 @@ class PushStream:
                 encode_tasks[tkey] = (transformer, transformed_pcm, key_ts, key_duration_us)
 
         # TransformKey -> list of (data, timestamp_us, duration_us)
-        transformed: dict[TransformKey, list[tuple[bytes, int, int]]] = {}
-
-        if encode_tasks:
+        transformed: dict[TransformKey, list[tuple[bytes, int, int]]]
+        if _encode_only_copies(encode_tasks, self._transform_last_input_end_us):
+            transformed = self._encode_transforms(encode_tasks, commit_generation)
+            # Yield so a producer that commits in a tight loop cannot starve the loop.
+            await asyncio.sleep(0)
+        else:
             transformed = await _run_off_loop(
                 self._encode_transforms, encode_tasks, commit_generation
             )
-            if not self._is_generation_active(commit_generation):
-                return {}
+        if not self._is_generation_active(commit_generation):
+            return {}
 
         return self._cache_and_deliver(transformed, roles_by_transform)
 
@@ -2155,23 +2249,28 @@ class PushStream:
     ) -> dict[TransformKey, list[CachedChunk]]:
         """Deliver encoded frames to their roles and return them for the late-join cache."""
         cache_results: defaultdict[TransformKey, list[CachedChunk]] = defaultdict(list)
-        active_roles = {role for _client, role in self._get_audio_roles()}
-        joining_keys = {
-            self._build_transform_key(join_req, join_req.channel_id or MAIN_CHANNEL, role)
-            for role in [
-                *self._pending_join_roles,
-                *(role for _client, role in self._get_warm_reattached_audio_roles()),
-            ]
-            if (join_req := role.get_audio_requirements()) is not None
-        }
+        active_roles = {role for _client, role, _req in self._scan_audio_roles()}
+        joining_keys: set[TransformKey] = set()
+        for role in [
+            *self._pending_join_roles,
+            *(role for _client, role in self._get_warm_reattached_audio_roles()),
+        ]:
+            join_req = role.get_audio_requirements()
+            if join_req is None:
+                continue
+            channel_id = join_req.channel_id or MAIN_CHANNEL
+            join_key = self._build_transform_key(join_req, channel_id, role)
+            # A join replays its key's encoded audio, or the PCM cache when that key is empty.
+            if self._role_chunk_cache.get(join_key) or not self._has_pcm_cache(channel_id):
+                joining_keys.add(join_key)
 
         for tkey, frame_list in transformed.items():
             roles = roles_by_transform.get(tkey, [])
             if tkey not in joining_keys and not any(r in active_roles for r in roles):
                 # Every recipient was excluded mid-commit (e.g. a format change
-                # deferred the sole role to the join path) and no pending join is on
-                # this key; caching these frames would repopulate the transform key
-                # the boundary just evicted.
+                # deferred the sole role to the join path) and no pending join replays
+                # this key's encoded audio; caching these frames would repopulate the
+                # transform key the boundary just evicted.
                 continue
             # The roles of a key resume at the same point after a cut.
             resume_at_us = next(
@@ -2363,6 +2462,8 @@ class PushStream:
         self._started_roles.discard(role)
         self._pending_join_roles.discard(role)
         self._resume_at_us.pop(role, None)
+        # Cancel the catch-up before the reset below, so its worker encodes nothing after it.
+        self._leave_catchups(role)
         req = role.get_audio_requirements()
         if req is not None:
             channel_id = req.channel_id or MAIN_CHANNEL
@@ -2383,15 +2484,6 @@ class PushStream:
                         and rkey.target_channels == req.channels
                     ):
                         self._resamplers.pop(rkey, None)
-        for tkey in list(self._catchup_roles.keys()):
-            roles = self._catchup_roles[tkey]
-            roles.pop(role, None)
-            if not roles:
-                self._catchup_roles.pop(tkey, None)
-                self._catchup_state.pop(tkey, None)
-                task = self._catchup_tasks.pop(tkey, None)
-                if task is not None:
-                    task.cancel()
         # Drop cached transform keys for this role to avoid stale lookups.
         role_id = id(role)
         stale_transform_keys: set[TransformKey] = set()
@@ -2403,6 +2495,23 @@ class PushStream:
             if not self._other_roles_use_transform_key(stale_tkey, role):
                 self._transform_last_input_end_us.pop(stale_tkey, None)
 
+    def _leave_catchups(self, role: Role, *, keep: TransformKey | None = None) -> None:
+        """Remove the role from other catch-ups and cancel those left without recipients."""
+        for tkey in list(self._catchup_roles.keys()):
+            if tkey == keep:
+                continue
+            roles = self._catchup_roles[tkey]
+            roles.pop(role, None)
+            if not roles:
+                self._catchup_roles.pop(tkey, None)
+                encoder = self._catchup_encoders.pop(tkey, None)
+                # Only a running catch-up owns its key. A finished one shares it with live roles.
+                if self._catchup_state.pop(tkey, None) == "catching_up":
+                    self._drop_catchup_output(tkey, encoder)
+                task = self._catchup_tasks.pop(tkey, None)
+                if task is not None:
+                    task.cancel()
+
     def on_role_format_changed(self, role: Role, *, resume_at_us: int | None = None) -> None:
         """Rejoin a role whose audio format changed mid-stream.
 
@@ -2412,6 +2521,9 @@ class PushStream:
         commits need no abort: the synchronous join deferral moves the role into
         _pending_join_roles, which excludes it from live delivery.
         """
+        # Cancel catch-ups before the resets below, so their workers encode nothing after them.
+        self._leave_catchups(role)
+
         # Invalidate transform key cache entries for this role
         role_id = id(role)
         stale_transform_keys: set[TransformKey] = set()
@@ -2429,17 +2541,6 @@ class PushStream:
                 if transformer is not None:
                     with self._transformer_lock:
                         transformer.reset()
-
-        # Clean up any catchup state referencing this role
-        for tkey in list(self._catchup_roles.keys()):
-            roles = self._catchup_roles[tkey]
-            roles.pop(role, None)
-            if not roles:
-                self._catchup_roles.pop(tkey, None)
-                self._catchup_state.pop(tkey, None)
-                task = self._catchup_tasks.pop(tkey, None)
-                if task is not None:
-                    task.cancel()
 
         if resume_at_us is None:
             self._resume_at_us.pop(role, None)
@@ -2462,6 +2563,11 @@ class PushStream:
             role: The role that joined.
         """
         self._audio_roles_changed.set()
+        # A warm reconnect can reuse the role with a different format before a deferred join.
+        if self._catchup_roles and (req := role.get_audio_requirements()) is not None:
+            self._leave_catchups(
+                role, keep=self._build_transform_key(req, req.channel_id or MAIN_CHANNEL, role)
+            )
         # Join immediately so replay anchors to the current shared timeline.
         # Deferring by wall-clock time can desynchronize grouped players.
         if self._commit_in_flight > 0:
@@ -2470,7 +2576,7 @@ class PushStream:
             return
         self._do_role_join(role)
 
-    def _do_role_join(self, role: Role) -> None:
+    def _do_role_join(self, role: Role) -> None:  # noqa: PLR0915
         """Execute role join with cached chunk replay."""
         self._pending_join_roles.discard(role)
         if any(
@@ -2503,7 +2609,7 @@ class PushStream:
                 return
 
             if self._has_pcm_cache(channel_id) and not self._other_roles_use_transform_key(
-                cache_key, role
+                cache_key, role, ignore_pending=True
             ):
                 channel_pcm_cache = self._pcm_chunk_cache.get(channel_id.int)
                 if channel_pcm_cache:
@@ -2545,6 +2651,7 @@ class PushStream:
 
                 self._catchup_state[cache_key] = "catching_up"
                 self._catchup_roles[cache_key] = {role: None}
+                self._catchup_encoders[cache_key] = req.transformer
                 task = create_task(self._start_catchup_encoding(role, req, channel_id, cache_key))
                 # An eager task can finish inside create_task, after its own
                 # cleanup already removed the map entry. Don't re-add it.
@@ -2593,11 +2700,13 @@ class PushStream:
 
         self._send_cached_chunks_to_role(role, list(islice(cached, start_index, None)), now_us)
 
-    def _other_roles_use_transform_key(self, cache_key: TransformKey, exclude_role: Role) -> bool:
+    def _other_roles_use_transform_key(
+        self, cache_key: TransformKey, exclude_role: Role, *, ignore_pending: bool = False
+    ) -> bool:
         """Check if any other active pipeline role uses the same TransformKey."""
         for client in self._group.clients:
             for role in client.active_roles:
-                if role is exclude_role:
+                if role is exclude_role or (ignore_pending and role in self._pending_join_roles):
                     continue
                 if not self._role_in_audio_pipeline(client, role):
                     continue
@@ -2725,14 +2834,18 @@ class PushStream:
         *,
         resamplers: dict[_ResamplerKey, _ResamplerState] | None = None,
         quantizers: dict[_ResamplerKey, _ResamplerState] | None = None,
+        is_current: Callable[[], bool] | None = None,
     ) -> list[CachedChunk]:
         """Resample PCM chunks to the target format and encode them sequentially.
 
-        Yields periodically so a deep cache does not stall the loop. Output timestamps
-        come from the cached chunks, so they are unaffected by when the work runs.
+        A sequence of `_PCM_SEQUENCE_SLICE_US` or more is encoded on worker
+        threads, one slice of that length per call, so a deep cache does not stall the
+        loop. Output timestamps come from the cached chunks, so they are unaffected by
+        when the work runs.
 
         Pass `resamplers`/`quantizers` to share state across calls (single resampler
-        instance per key reused between batches).
+        instance per key reused between batches). A worker stops encoding once
+        `is_current` returns False.
         """
         tkey = self._build_transform_key(req, channel_id)
         cached: list[CachedChunk] = []
@@ -2740,116 +2853,181 @@ class PushStream:
             resamplers = {}
         if quantizers is None:
             quantizers = {}
-        since_yield_us = 0
 
-        for chunk in pcm_chunks:
-            since_yield_us += chunk.duration_us
-            if since_yield_us >= _PCM_SEQUENCE_YIELD_INTERVAL_US:
-                since_yield_us = 0
-                await asyncio.sleep(0)
-
-            source_format = AudioFormat(
-                sample_rate=chunk.sample_rate,
-                bit_depth=chunk.bit_depth,
-                channels=chunk.channels,
-                sample_type=chunk.sample_type,
-            )
-            target_format = _processing_format_for_roles(
-                source_format,
-                target_sample_rate=req.sample_rate,
-                target_bit_depth=req.bit_depth,
-                target_channels=req.channels,
-            )
-            current_resampler_key = _ResamplerKey(
-                channel_id=channel_id,
-                source_format=source_format,
-                target_sample_rate=req.sample_rate,
-                target_channels=req.channels,
-                target_bit_depth=target_format.bit_depth,
-                target_sample_type=target_format.sample_type,
-            )
-            # Format changed: flush prior resampler now to keep output timestamp-ordered.
-            for prev_resampler_key in [key for key in resamplers if key != current_resampler_key]:
+        if sum(chunk.duration_us for chunk in pcm_chunks) < _PCM_SEQUENCE_SLICE_US:
+            # Short sequences finish without suspending, like the last rounds of a hand-off.
+            for chunk in pcm_chunks:
                 cached.extend(
-                    self._flush_resampler_to_chunks(
-                        resamplers.pop(prev_resampler_key),
-                        quantizers,
-                        encoder,
-                        req,
-                        channel_id,
-                        end_us=chunk.timestamp_us,
+                    self._encode_pcm_chunk(
+                        chunk, tkey, encoder, req, channel_id, resamplers, quantizers
                     )
                 )
+            return cached
 
-            resampler_state = resamplers.get(current_resampler_key)
-            if resampler_state is None:
-                resampler_state = _create_resampler_state(
-                    current_resampler_key,
-                    source_format,
-                    target_format,
+        slices: list[list[CachedPCMChunk]] = [[]]
+        slice_us = 0
+        for chunk in pcm_chunks:
+            if slice_us >= _PCM_SEQUENCE_SLICE_US:
+                slices.append([])
+                slice_us = 0
+            slices[-1].append(chunk)
+            slice_us += chunk.duration_us
+        for pcm_slice in slices:
+            cached.extend(
+                await _run_off_loop(
+                    self._encode_pcm_slice,
+                    pcm_slice,
+                    tkey,
+                    encoder,
+                    req,
+                    channel_id,
+                    resamplers,
+                    quantizers,
+                    is_current,
                 )
-                resamplers[current_resampler_key] = resampler_state
-            # Skip input the resampler already consumed, like live delivery.
-            unconsumed = _unconsumed_input(
-                resampler_state, chunk.pcm_data, source_format, chunk.timestamp_us
             )
-            if unconsumed is None:
-                continue
-            unconsumed_pcm, unconsumed_ts = unconsumed
+        return cached
 
-            resampled = _resample_pcm_standalone(
-                resampler_state,
-                unconsumed_pcm,
+    def _encode_pcm_slice(
+        self,
+        pcm_chunks: list[CachedPCMChunk],
+        tkey: TransformKey,
+        encoder: AudioTransformer | None,
+        req: AudioRequirements,
+        channel_id: UUID,
+        resamplers: dict[_ResamplerKey, _ResamplerState],
+        quantizers: dict[_ResamplerKey, _ResamplerState],
+        is_current: Callable[[], bool] | None,
+    ) -> list[CachedChunk]:
+        """Encode cached PCM chunks until `is_current` returns False. Worker thread."""
+        cached: list[CachedChunk] = []
+        for chunk in pcm_chunks:
+            # Whatever cancels this catch-up does so before it resets under the lock, so no
+            # chunk is encoded after the reset.
+            with self._transformer_lock:
+                if is_current is not None and not is_current():
+                    break
+                cached.extend(
+                    self._encode_pcm_chunk(
+                        chunk, tkey, encoder, req, channel_id, resamplers, quantizers
+                    )
+                )
+        return cached
+
+    def _encode_pcm_chunk(
+        self,
+        chunk: CachedPCMChunk,
+        tkey: TransformKey,
+        encoder: AudioTransformer | None,
+        req: AudioRequirements,
+        channel_id: UUID,
+        resamplers: dict[_ResamplerKey, _ResamplerState],
+        quantizers: dict[_ResamplerKey, _ResamplerState],
+    ) -> list[CachedChunk]:
+        """Resample, quantize and encode one cached PCM chunk."""
+        cached: list[CachedChunk] = []
+        source_format = AudioFormat(
+            sample_rate=chunk.sample_rate,
+            bit_depth=chunk.bit_depth,
+            channels=chunk.channels,
+            sample_type=chunk.sample_type,
+        )
+        target_format = _processing_format_for_roles(
+            source_format,
+            target_sample_rate=req.sample_rate,
+            target_bit_depth=req.bit_depth,
+            target_channels=req.channels,
+        )
+        current_resampler_key = _ResamplerKey(
+            channel_id=channel_id,
+            source_format=source_format,
+            target_sample_rate=req.sample_rate,
+            target_channels=req.channels,
+            target_bit_depth=target_format.bit_depth,
+            target_sample_type=target_format.sample_type,
+        )
+        # Format changed: flush prior resampler now to keep output timestamp-ordered.
+        for prev_resampler_key in [key for key in resamplers if key != current_resampler_key]:
+            cached.extend(
+                self._flush_resampler_to_chunks(
+                    resamplers.pop(prev_resampler_key),
+                    quantizers,
+                    encoder,
+                    req,
+                    channel_id,
+                    end_us=chunk.timestamp_us,
+                )
+            )
+
+        resampler_state = resamplers.get(current_resampler_key)
+        if resampler_state is None:
+            resampler_state = _create_resampler_state(
+                current_resampler_key,
                 source_format,
-                unconsumed_ts,
+                target_format,
             )
-            if not resampled.pcm_data:
-                continue
+            resamplers[current_resampler_key] = resampler_state
+        # Skip input the resampler already consumed, like live delivery.
+        unconsumed = _unconsumed_input(
+            resampler_state, chunk.pcm_data, source_format, chunk.timestamp_us
+        )
+        if unconsumed is None:
+            return cached
+        unconsumed_pcm, unconsumed_ts = unconsumed
 
-            resampled_pcm = resampled.pcm_data
-            needs_s32_to_s24_conversion = resampled.needs_s32_to_s24_conversion
-            output_start_ts = resampled.output_start_ts
-            sample_count = resampled.sample_count
+        resampled = _resample_pcm_standalone(
+            resampler_state,
+            unconsumed_pcm,
+            source_format,
+            unconsumed_ts,
+        )
+        if not resampled.pcm_data:
+            return cached
 
-            if resampled.sample_type == "float":
-                edge_quantized = _quantize_float_pcm(
-                    channel_id=channel_id,
-                    pcm_data=resampled_pcm,
-                    output_ts=resampled.output_start_ts,
-                    sample_rate=req.sample_rate,
-                    channels=req.channels,
-                    target_bit_depth=req.bit_depth,
-                    resampler_cache=quantizers,
-                )
-                resampled_pcm = edge_quantized.pcm_data
-                needs_s32_to_s24_conversion = edge_quantized.needs_s32_to_s24_conversion
-                output_start_ts = edge_quantized.output_start_ts
-                sample_count = edge_quantized.sample_count
+        resampled_pcm = resampled.pcm_data
+        needs_s32_to_s24_conversion = resampled.needs_s32_to_s24_conversion
+        output_start_ts = resampled.output_start_ts
+        sample_count = resampled.sample_count
 
-            if (
-                needs_s32_to_s24_conversion
-                and req.bit_depth == 24
-                and isinstance(encoder, PcmPassthrough)
-            ):
-                resampled_pcm = _convert_s32_to_s24(resampled_pcm)
-            duration_us = int(sample_count * 1_000_000 / req.sample_rate) if sample_count > 0 else 0
-
-            encoded_frames = self._encode_transform_for_key(
-                tkey,
-                encoder,
-                resampled_pcm,
-                output_start_ts,
-                duration_us,
+        if resampled.sample_type == "float":
+            edge_quantized = _quantize_float_pcm(
+                channel_id=channel_id,
+                pcm_data=resampled_pcm,
+                output_ts=resampled.output_start_ts,
+                sample_rate=req.sample_rate,
+                channels=req.channels,
+                target_bit_depth=req.bit_depth,
+                resampler_cache=quantizers,
             )
-            for data, ts, dur in encoded_frames:
-                cached.append(
-                    CachedChunk(
-                        timestamp_us=ts,
-                        duration_us=dur,
-                        payload=data,
-                        byte_count=len(data),
-                    )
+            resampled_pcm = edge_quantized.pcm_data
+            needs_s32_to_s24_conversion = edge_quantized.needs_s32_to_s24_conversion
+            output_start_ts = edge_quantized.output_start_ts
+            sample_count = edge_quantized.sample_count
+
+        if (
+            needs_s32_to_s24_conversion
+            and req.bit_depth == 24
+            and isinstance(encoder, PcmPassthrough)
+        ):
+            resampled_pcm = _convert_s32_to_s24(resampled_pcm)
+        duration_us = int(sample_count * 1_000_000 / req.sample_rate) if sample_count > 0 else 0
+
+        encoded_frames = self._encode_transform_for_key(
+            tkey,
+            encoder,
+            resampled_pcm,
+            output_start_ts,
+            duration_us,
+        )
+        for data, ts, dur in encoded_frames:
+            cached.append(
+                CachedChunk(
+                    timestamp_us=ts,
+                    duration_us=dur,
+                    payload=data,
+                    byte_count=len(data),
                 )
+            )
 
         return cached
 
@@ -2862,6 +3040,7 @@ class PushStream:
         *,
         resamplers: dict[_ResamplerKey, _ResamplerState] | None = None,
         quantizers: dict[_ResamplerKey, _ResamplerState] | None = None,
+        is_current: Callable[[], bool] | None = None,
     ) -> list[CachedChunk]:
         return await self._encode_pcm_sequence(
             pcm_chunks,
@@ -2870,6 +3049,7 @@ class PushStream:
             channel_id,
             resamplers=resamplers,
             quantizers=quantizers,
+            is_current=is_current,
         )
 
     def _flush_resampler_to_chunks(
@@ -2913,6 +3093,20 @@ class PushStream:
             for data, ts, dur in encoded_frames
         ]
 
+    def _catchup_timestamps(
+        self, role: Role, channel_id: UUID, encoder: AudioTransformer | None
+    ) -> tuple[int, int]:
+        """Return when to start encoding and when the player can start playback."""
+        if (resume_at_us := self._resume_at_us.get(role)) is not None:
+            return resume_at_us - _resume_lead_us(encoder), resume_at_us
+
+        target_us = self.get_late_join_target_timestamp_us(
+            role=role, channel_id=channel_id, align_to_channel_tail=channel_id != MAIN_CHANNEL
+        )
+        if encoder is not None and channel_id != MAIN_CHANNEL:
+            return max(0, target_us - ENCODER_CATCHUP_WARMUP_US), target_us
+        return target_us, target_us
+
     async def _start_catchup_encoding(  # noqa: C901, PLR0912, PLR0915
         self,
         role: Role,
@@ -2933,32 +3127,30 @@ class PushStream:
         # this role's tkey will appear later and are safe to overwrite.
         established_resampler_keys = set(self._resamplers.keys())
 
-        resume_lead_us = _resume_lead_us(encoder)
+        generation = self._stream_generation
+        owner = self._catchup_roles.get(cache_key)
+
+        def is_current() -> bool:
+            """Return False once this catch-up was cancelled. Also runs on worker threads."""
+            return (
+                self._is_generation_active(generation)
+                and self._catchup_roles.get(cache_key) is owner
+            )
+
         try:
-            if encoder is not None:
-                encoder.reset()
-            self._transform_last_input_end_us.pop(cache_key, None)
+            # A cancelled catch-up for this key can still be inside one encode call on a worker.
+            with self._transformer_lock:
+                if encoder is not None:
+                    encoder.reset()
+                self._transform_last_input_end_us.pop(cache_key, None)
             pcm_chunks = list(self._pcm_chunk_cache.get(channel_int, []))
-            align_to_channel_tail = channel_id != MAIN_CHANNEL
-            resume_at_us = self._resume_at_us.get(role)
-            if resume_at_us is not None:
-                target_ts = encode_start_ts = resume_at_us
-                encode_start_ts -= resume_lead_us
-            else:
-                target_ts = self.get_late_join_target_timestamp_us(
-                    role=role,
-                    channel_id=channel_id,
-                    align_to_channel_tail=align_to_channel_tail,
-                )
-                encode_start_ts = target_ts
-                if encoder is not None and align_to_channel_tail:
-                    encode_start_ts = max(0, target_ts - ENCODER_CATCHUP_WARMUP_US)
+            encode_start_ts, target_ts = self._catchup_timestamps(role, channel_id, encoder)
             eligible = [
                 chunk
                 for chunk in pcm_chunks
                 if chunk.timestamp_us + chunk.duration_us > encode_start_ts
             ]
-            if resume_at_us is not None and eligible:
+            if role in self._resume_at_us and eligible:
                 eligible[0] = _trim_pcm_chunk_start(eligible[0], encode_start_ts)
 
             if not eligible:
@@ -2974,6 +3166,7 @@ class PushStream:
                 channel_id,
                 resamplers=catchup_resamplers,
                 quantizers=catchup_quantizers,
+                is_current=is_current,
             )
 
             if encoded and self._catchup_state.get(cache_key) == "catching_up":
@@ -3029,6 +3222,7 @@ class PushStream:
                     channel_id,
                     resamplers=catchup_resamplers,
                     quantizers=catchup_quantizers,
+                    is_current=is_current,
                 )
 
                 if new_encoded and self._catchup_state.get(cache_key) == "catching_up":
@@ -3055,6 +3249,7 @@ class PushStream:
                     channel_id,
                     resamplers=catchup_resamplers,
                     quantizers=catchup_quantizers,
+                    is_current=is_current,
                 )
                 if drained and self._catchup_state.get(cache_key) == "catching_up":
                     self._role_chunk_cache[cache_key].extend(drained)
@@ -3109,13 +3304,21 @@ class PushStream:
                     if qkey not in established_resampler_keys:
                         self._resamplers[qkey] = qstate
 
-            now_us = self._clock.now_us()
             encoded_cache: deque[CachedChunk] = self._role_chunk_cache.get(cache_key, deque())
             chunks_to_send = list(encoded_cache)
             catchup_roles = self._catchup_roles.get(cache_key, {role: None})
+            active_roles = {r for _client, r, _req in self._scan_audio_roles()}
             for r, joined_target_us in catchup_roles.items():
+                # A reattached role still awaiting client/state replays from the cache on join.
+                if r not in active_roles:
+                    continue
                 # Encoder warm-up and the chunk straddling target_ts start short of the send-ahead.
-                not_before_us = target_ts if joined_target_us is None else joined_target_us
+                now_us = self._clock.now_us()
+                # Reapplying the join cushion could skip a chunk still eligible for a timed clear.
+                not_before_us = max(
+                    target_ts if joined_target_us is None else joined_target_us,
+                    now_us + self._role_send_ahead_us(r, include_hold_back=False),
+                )
                 self._send_cached_chunks_to_role(
                     r,
                     chunks_to_send,
@@ -3125,25 +3328,39 @@ class PushStream:
 
             self._catchup_state[cache_key] = "live"
         finally:
-            if self._catchup_state.get(cache_key) != "live":
-                # Catchup was cancelled (e.g. role left mid-catchup). Clear partial state
+            # A cancelled catch-up leaves its key to whatever cancelled it, since a replacement
+            # may already use the key.
+            owns_key = is_current()
+            if owns_key and self._catchup_state.get(cache_key) != "live":
+                # Catchup ended while still current (e.g. on an error). Clear partial state
                 # so a future re-join doesn't hit a stale cache or stale encoder pending
                 # that would back-shift live chunks via candidate_base.
                 self._catchup_state.pop(cache_key, None)
                 self._catchup_roles.pop(cache_key, None)
-                self._role_chunk_cache.pop(cache_key, None)
-                self._transform_last_input_end_us.pop(cache_key, None)
-                if encoder is not None:
-                    with self._transformer_lock:
-                        encoder.reset()
-            self._catchup_tasks.pop(cache_key, None)
+                self._catchup_encoders.pop(cache_key, None)
+                self._drop_catchup_output(cache_key, encoder)
+            if owns_key:
+                self._catchup_tasks.pop(cache_key, None)
+
+    def _drop_catchup_output(self, tkey: TransformKey, encoder: AudioTransformer | None) -> None:
+        """Drop what a catch-up encoded for its key and reset its encoder."""
+        self._role_chunk_cache.pop(tkey, None)
+        with self._transformer_lock:
+            self._transform_last_input_end_us.pop(tkey, None)
+            if encoder is not None:
+                encoder.reset()
 
     def _cancel_catchup_tasks(self) -> None:
         for task in self._catchup_tasks.values():
             task.cancel()
+        # Reset every catch-up's encoder, since stop() and clear() reset only the encoders that
+        # pipeline roles currently report.
+        for tkey, encoder in self._catchup_encoders.items():
+            self._drop_catchup_output(tkey, encoder)
         self._catchup_tasks.clear()
         self._catchup_state.clear()
         self._catchup_roles.clear()
+        self._catchup_encoders.clear()
 
     async def flush_audio(self) -> None:
         """
@@ -3625,6 +3842,7 @@ class PushStream:
                 continue
             self._catchup_state[tkey] = "catching_up"
             self._catchup_roles[tkey] = dict.fromkeys(roles)
+            self._catchup_encoders[tkey] = req.transformer
             task = create_task(self._start_catchup_encoding(roles[0], req, channel_id, tkey))
             if not task.done():
                 self._catchup_tasks[tkey] = task

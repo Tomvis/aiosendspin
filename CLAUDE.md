@@ -11,6 +11,8 @@ This guidance is aimed at Claude Code but may also be suitable for other AI tool
 ./scripts/run-in-env.sh pytest               # Run tests only
 ./scripts/run-in-env.sh pytest tests/server/test_push_stream_behavior.py -v  # Run specific test file
 ./scripts/run-in-env.sh pytest -k "test_name"  # Run tests matching pattern
+./scripts/run-in-env.sh python scripts/benchmark_server.py --list  # Named scenarios that measure server CPU, loop lag and memory
+./scripts/run-in-env.sh python scripts/benchmark_server.py flac-10 --out /tmp/bench/before/flac-10.json  # One folder per code version, print each with --table <dir>
 ```
 
 ## Specification
@@ -87,7 +89,7 @@ User PCM → prepare_audio(pcm, format) → commit_audio()
 
 ### Models & Serialization
 
-`models/` holds only types sent over the wire. Mashumaro `DataClassORJSONMixin` dataclasses with discriminator-based polymorphic dispatch on `"type"` field. Binary messages use a 9-byte header (1B message type + 8B timestamp_us); player audio chunks add a 4B `send_ahead` (13 bytes, `models/player.py`). Key model files:
+`models/` holds only types sent over the wire. Mashumaro `DataClassDictMixin` dataclasses, serialized with the standard `json` module, with discriminator-based polymorphic dispatch on `"type"` field. Binary messages use a 9-byte header (1B message type + 8B timestamp_us); player audio chunks add a 4B `send_ahead` (13 bytes, `models/player.py`). Key model files:
 
 - `models/core.py`: Protocol messages (`ClientHelloPayload`, `StreamStartPayload`, `ServerTimePayload`, etc.)
 - `models/types.py`: Enums (`AudioCodec`, `BinaryMessageType`, `ClientStateType`, `PlaybackStateType`, etc.)

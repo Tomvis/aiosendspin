@@ -6,6 +6,7 @@ import asyncio
 import gc
 import threading
 import weakref
+from dataclasses import replace
 from io import BytesIO
 from typing import Any
 from unittest.mock import MagicMock
@@ -20,6 +21,7 @@ from aiosendspin.models.types import ArtworkSource, PictureFormat
 from aiosendspin.server.roles.artwork.events import ArtworkClearedEvent, ArtworkUpdatedEvent
 from aiosendspin.server.roles.artwork.group import ArtworkGroupRole, _encode_slots
 from aiosendspin.server.roles.artwork.v1 import ArtworkV1Role
+from aiosendspin.util import create_task
 
 
 def _make_group_stub() -> MagicMock:
@@ -105,13 +107,13 @@ _CHANNEL = ArtworkChannel(source=ArtworkSource.ALBUM, format=PictureFormat.PNG, 
 
 
 class _Member:
-    """Artwork role recording what it is sent, as (image size or None, timestamp)."""
+    """Artwork role recording what it is sent, as (red value or None, timestamp)."""
 
     role_id = "artwork@v1"
 
-    def __init__(self, *, can_cancel: bool = True) -> None:
+    def __init__(self, *, can_cancel: bool = True, size: int = 2) -> None:
         self.sent: list[tuple[int | None, int] | tuple[str]] = []
-        self.channels = {0: _CHANNEL}
+        self.channels = {0: replace(_CHANNEL, width=size, height=size)}
         self._can_cancel = can_cancel
 
     def get_channel_configs(self) -> dict[int, ArtworkChannel]:
@@ -143,12 +145,19 @@ def _image(red: int) -> Image.Image:
     return Image.new("RGB", (2, 2), (red, 0, 0))
 
 
-def _gate_encoding(agr: ArtworkGroupRole, monkeypatch: pytest.MonkeyPatch) -> threading.Event:
+def _gate_encoding(
+    agr: ArtworkGroupRole,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    started: threading.Event | None = None,
+) -> threading.Event:
     """Hold every image encode until the returned event is set."""
     release = threading.Event()
     encode = agr._process_and_encode_image  # noqa: SLF001
 
     def _gated(*args: Any) -> bytes:
+        if started is not None:
+            started.set()
         release.wait(5)
         return encode(*args)
 
@@ -269,6 +278,57 @@ async def test_warm_reconnect_replay_waits_for_send_in_progress(
     await _settle()
 
     assert member.sent == [(1, 1_000_000), (2, 1_500_000), (1, 1_000_000), (2, 1_500_000)]
+
+
+@pytest.mark.asyncio
+async def test_direct_update_skips_a_member_that_moved_groups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Only the display that stayed gets the shared image after the new group's replay."""
+    old = ArtworkGroupRole(_make_group_stub())
+    new = ArtworkGroupRole(_make_group_stub())
+    await new.set_album_artwork(_image(200))
+    moving, staying = _Member(), _Member()
+    for member in (moving, staying):
+        old.subscribe(member)  # type: ignore[arg-type]
+    started = threading.Event()
+    release = _gate_encoding(old, monkeypatch, started=started)
+
+    send = asyncio.create_task(old.set_album_artwork(_image(10)))
+    try:
+        assert await asyncio.to_thread(started.wait, 5)
+        old.unsubscribe(moving)  # type: ignore[arg-type]
+        new.subscribe(moving)  # type: ignore[arg-type]
+        await new._replay_tasks[moving][0]  # noqa: SLF001
+    finally:
+        release.set()
+        await send
+
+    assert staying.sent == [(None, 123_456), (10, 123_456)]
+    assert moving.sent == [(None, 123_456), (200, 123_456)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["clear", "cancel"])
+async def test_member_leave_skips_queued_artwork_changes(operation: str) -> None:
+    """A queued clear or cancellation cannot discard artwork from the next group."""
+    old = ArtworkGroupRole(_make_group_stub())
+    member = _Member()
+    old.subscribe(member)  # type: ignore[arg-type]
+    await old.set_album_artwork(_image(10), timestamp_us=1_500_000)
+    member.sent.clear()
+
+    async with old._send_lock(member, 0):  # noqa: SLF001
+        if operation == "clear":
+            update = create_task(old.set_album_artwork(None))
+        else:
+            update = create_task(old.cancel_scheduled(ArtworkSource.ALBUM))
+        # Let the per-channel send reach the lock before the member leaves.
+        await asyncio.sleep(0)
+        old.unsubscribe(member)  # type: ignore[arg-type]
+    await update
+
+    assert member.sent == []
 
 
 @pytest.mark.asyncio
@@ -410,7 +470,7 @@ async def test_encodes_for_many_members_run_two_at_a_time(
         return encode(*args)
 
     monkeypatch.setattr(agr, "_process_and_encode_image", _counted)
-    members = [_Member() for _ in range(3)]
+    members = [_Member(size=size) for size in (2, 3, 4)]
 
     for member in members:
         agr.subscribe(member)  # type: ignore[arg-type]
@@ -441,10 +501,10 @@ async def test_replays_waiting_for_a_worker_copy_nothing(
 
     monkeypatch.setattr(image, "copy", _counted_copy)
     release = _gate_encoding(agr, monkeypatch)
-    for member in (_Member(), _Member()):
+    for member in (_Member(size=2), _Member(size=3)):
         agr.subscribe(member)  # type: ignore[arg-type]
     await _settle()
-    waiting = _Member()
+    waiting = _Member(size=4)
 
     for _ in range(5):
         agr.send_current_artwork(waiting)  # type: ignore[arg-type]
@@ -475,7 +535,7 @@ async def test_groups_share_the_encode_workers(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(image, "copy", _counted_copy)
     releases = [_gate_encoding(agr, monkeypatch) for agr in roles]
     busy, waiting = roles
-    for member in (_Member(), _Member()):
+    for member in (_Member(size=2), _Member(size=3)):
         busy.subscribe(member)  # type: ignore[arg-type]
     await _settle()
     member = _Member()
@@ -488,6 +548,56 @@ async def test_groups_share_the_encode_workers(monkeypatch: pytest.MonkeyPatch) 
 
     assert copies_while_busy == 2
     assert member.sent == [(1, 1_000_000)]
+
+
+@pytest.mark.asyncio
+async def test_members_share_one_encode_per_channel_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Members asking for the same size and format get the bytes of one encode."""
+    group, _clock = _make_scheduling_group()
+    agr = ArtworkGroupRole(group)
+    members = [_Member() for _ in range(5)]
+    members[2].channels = {0: replace(_CHANNEL, width=3)}
+    members[3].channels = {0: replace(_CHANNEL, height=3)}
+    members[4].channels = {0: replace(_CHANNEL, format=PictureFormat.JPEG)}
+    agr._members = members  # type: ignore[assignment]  # noqa: SLF001
+    encodes = 0
+    encode = agr._process_and_encode_image  # noqa: SLF001
+
+    def _counted(*args: Any) -> bytes:
+        nonlocal encodes
+        encodes += 1
+        return encode(*args)
+
+    monkeypatch.setattr(agr, "_process_and_encode_image", _counted)
+
+    await agr.set_album_artwork(_image(1))
+
+    assert encodes == 4
+    assert members[0].sent == members[1].sent == [(1, 1_000_000)]
+
+
+@pytest.mark.asyncio
+async def test_member_leaving_mid_encode_keeps_the_send_to_the_others(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A member leaving while the encode it shares runs does not stop the other's send."""
+    group, _clock = _make_scheduling_group()
+    agr = ArtworkGroupRole(group)
+    await agr.set_album_artwork(_image(1))
+    release = _gate_encoding(agr, monkeypatch)
+    leaving, staying = _Member(), _Member()
+    for member in (leaving, staying):
+        agr.subscribe(member)  # type: ignore[arg-type]
+    await _settle()
+
+    agr.unsubscribe(leaving)  # type: ignore[arg-type]
+    release.set()
+    await _settle()
+
+    assert leaving.sent == []
+    assert staying.sent == [(1, 1_000_000)]
 
 
 @pytest.mark.asyncio
@@ -523,10 +633,11 @@ async def test_encode_failing_after_its_replay_left_is_logged(
 
 
 @pytest.mark.asyncio
-async def test_encode_waiting_for_a_worker_skips_a_disabled_channel(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("stop", ["disable_channel", "leave"])
+async def test_encode_waiting_for_a_worker_is_skipped_once_nobody_needs_it(
+    monkeypatch: pytest.MonkeyPatch, stop: str
 ) -> None:
-    """A channel turned off while its encode waits for a worker is never encoded."""
+    """A member that turns its channel off or leaves while its encode waits is never encoded."""
     group, _clock = _make_scheduling_group()
     agr = ArtworkGroupRole(group)
     await agr.set_album_artwork(_image(1))
@@ -540,14 +651,17 @@ async def test_encode_waiting_for_a_worker_skips_a_disabled_channel(
 
     monkeypatch.setattr(agr, "_process_and_encode_image", _counted)
     release = _gate_encoding(agr, monkeypatch)
-    for member in (_Member(), _Member()):
+    for member in (_Member(size=2), _Member(size=3)):
         agr.subscribe(member)  # type: ignore[arg-type]
     await _settle()
-    waiting = _Member()
+    waiting = _Member(size=4)
     agr.subscribe(waiting)  # type: ignore[arg-type]
     await _settle()
 
-    waiting.channels = {}
+    if stop == "leave":
+        agr.unsubscribe(waiting)  # type: ignore[arg-type]
+    else:
+        waiting.channels = {}
     release.set()
     await _settle()
 

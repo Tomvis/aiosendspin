@@ -1081,6 +1081,238 @@ async def test_run_off_loop_retrieves_worker_error_after_cancel(
     assert any(record.exc_info and record.exc_info[0] is ValueError for record in caplog.records)
 
 
+def _track_worker_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record the name of every function PushStream hands to a worker thread from now on."""
+    calls: list[str] = []
+    original_run_off_loop = push_stream_module._run_off_loop  # noqa: SLF001
+
+    async def _tracked_run_off_loop(func: Any, /, *args: object) -> Any:
+        calls.append(func.__name__)
+        return await original_run_off_loop(func, *args)
+
+    monkeypatch.setattr(push_stream_module, "_run_off_loop", _tracked_run_off_loop)
+    return calls
+
+
+def _transformer_role(
+    group: _DummyGroup, transformer_cls: type[Any], bit_depth: int = 16
+) -> _DummyRole:
+    transformer = group.transformer_pool.get_or_create(
+        transformer_cls,
+        channel_id=MAIN_CHANNEL.int,
+        sample_rate=48000,
+        bit_depth=bit_depth,
+        channels=2,
+        frame_duration_us=25_000,
+    )
+    role = _DummyRole(
+        AudioRequirements(
+            sample_rate=48000,
+            bit_depth=bit_depth,
+            channels=2,
+            transformer=transformer,
+            channel_id=MAIN_CHANNEL,
+            frame_duration_us=25_000,
+        )
+    )
+    group.clients.append(_DummyClient([role]))
+    return role
+
+
+_S16_48K = AudioFormat(sample_rate=48000, bit_depth=16, channels=2)
+_F32_48K = AudioFormat(sample_rate=48000, bit_depth=32, channels=2, sample_type="float")
+
+
+@pytest.mark.asyncio
+async def test_pcm_commit_at_the_source_format_stays_on_the_loop(
+    mock_loop: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A commit that only frames PCM uses no worker thread and still yields to the loop."""
+    group = _DummyGroup(clients=[])
+    role = _transformer_role(group, PcmPassthrough)
+    stream = PushStream(loop=mock_loop, clock=LoopClock(mock_loop), group=group)  # type: ignore[arg-type]
+    stream.prepare_audio(bytes(4800), _S16_48K)
+    await stream.commit_audio()
+    calls = _track_worker_calls(monkeypatch)
+    loop_ran: list[bool] = []
+    asyncio.get_running_loop().call_soon(loop_ran.append, True)  # noqa: FBT003
+
+    stream.prepare_audio(bytes(4800), _S16_48K)
+    await stream.commit_audio()
+
+    assert calls == []
+    assert loop_ran
+    assert len(role.received) == 2
+
+
+@pytest.mark.asyncio
+async def test_large_pcm_commit_encodes_on_a_worker(
+    mock_loop: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A commit with more PCM than the loop limit is framed on a worker thread."""
+    group = _DummyGroup(clients=[])
+    _transformer_role(group, PcmPassthrough)
+    stream = PushStream(loop=mock_loop, clock=LoopClock(mock_loop), group=group)  # type: ignore[arg-type]
+    stream.prepare_audio(bytes(4800), _S16_48K)
+    await stream.commit_audio()
+    calls = _track_worker_calls(monkeypatch)
+
+    stream.prepare_audio(bytes(48000 * 4), _S16_48K)
+    await stream.commit_audio()
+
+    assert calls == ["_encode_transforms"]
+
+
+@pytest.mark.asyncio
+async def test_subclass_of_a_builtin_transformer_runs_on_a_worker(mock_loop: Any) -> None:
+    """Only the exact built-in classes run on the loop, so application code never does."""
+    process_threads: list[int] = []
+
+    class _ApplicationPcm(PcmPassthrough):
+        def process(
+            self, pcm: bytes, timestamp_us: int, duration_us: int
+        ) -> list[tuple[bytes, int]]:
+            process_threads.append(threading.get_ident())
+            return super().process(pcm, timestamp_us, duration_us)
+
+    group = _DummyGroup(clients=[])
+    _transformer_role(group, _ApplicationPcm)
+    stream = PushStream(loop=mock_loop, clock=LoopClock(mock_loop), group=group)  # type: ignore[arg-type]
+    for _ in range(2):
+        stream.prepare_audio(bytes(4800), _S16_48K)
+        await stream.commit_audio()
+
+    assert len(process_threads) == 2
+    assert threading.get_ident() not in process_threads
+
+
+@pytest.mark.asyncio
+async def test_float_commit_quantizes_every_depth_in_one_worker_call(
+    mock_loop: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Float audio for several integer depths is quantized in a single worker call."""
+    group = _DummyGroup(clients=[])
+    for bit_depth in (16, 24):
+        _transformer_role(group, PcmPassthrough, bit_depth)
+    stream = PushStream(loop=mock_loop, clock=LoopClock(mock_loop), group=group)  # type: ignore[arg-type]
+    stream.prepare_audio(bytes(960 * 8), _F32_48K)
+    await stream.commit_audio()
+    calls = _track_worker_calls(monkeypatch)
+
+    stream.prepare_audio(bytes(960 * 8), _F32_48K)
+    await stream.commit_audio()
+
+    assert calls == ["_quantize_resampled"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoder_cls", [FlacEncoder, OpusEncoder])
+async def test_encoder_uses_a_worker_only_for_commits_that_complete_a_block(
+    mock_loop: Any, monkeypatch: pytest.MonkeyPatch, encoder_cls: type[FlacEncoder | OpusEncoder]
+) -> None:
+    """An encoder that only buffers a commit runs on the loop, one that encodes on a worker."""
+    group = _DummyGroup(clients=[])
+    role = _transformer_role(group, encoder_cls)
+    block_frames = role.get_audio_requirements().transformer.frame_samples  # type: ignore[union-attr]
+    stream = PushStream(loop=mock_loop, clock=LoopClock(mock_loop), group=group)  # type: ignore[arg-type]
+    stream.prepare_audio(bytes(240 * 4), _S16_48K)
+    await stream.commit_audio()
+    calls = _track_worker_calls(monkeypatch)
+
+    stream.prepare_audio(bytes((block_frames - 480) * 4), _S16_48K)
+    await stream.commit_audio()
+    assert calls == []
+
+    stream.prepare_audio(bytes(240 * 4), _S16_48K)
+    await stream.commit_audio()
+    assert calls == ["_encode_transforms"]
+
+    stream.prepare_audio(bytes(240 * 4), _S16_48K)
+    await stream.commit_audio()
+    assert calls == ["_encode_transforms"]
+
+
+@pytest.mark.asyncio
+async def test_encoder_uses_a_worker_after_a_jump_in_its_input_timeline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A commit that follows a long pause can reopen the encoder, so it runs on a worker."""
+    group = _DummyGroup(clients=[])
+    _transformer_role(group, FlacEncoder)
+    clock = ManualClock(now_us_value=1_000_000)
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=clock, group=group)  # type: ignore[arg-type]
+    for _ in range(2):
+        stream.prepare_audio(bytes(240 * 4), _S16_48K)
+        await stream.commit_audio()
+    calls = _track_worker_calls(monkeypatch)
+
+    clock.advance_us(5_000_000)
+    stream.prepare_audio(bytes(240 * 4), _S16_48K)
+    await stream.commit_audio()
+
+    assert calls == ["_encode_transforms"]
+
+
+@pytest.mark.asyncio
+async def test_large_packed_24_bit_commit_is_expanded_on_a_worker(
+    mock_loop: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pass-through still converts packed 24-bit PCM, which a large commit does on a worker."""
+    group = _DummyGroup(clients=[])
+    _transformer_role(group, PcmPassthrough, 24)
+    stream = PushStream(loop=mock_loop, clock=LoopClock(mock_loop), group=group)  # type: ignore[arg-type]
+    s24_48k = AudioFormat(sample_rate=48000, bit_depth=24, channels=2)
+    stream.prepare_audio(bytes(4800 * 6), s24_48k)
+    await stream.commit_audio()
+    calls = _track_worker_calls(monkeypatch)
+
+    stream.prepare_audio(bytes(4800 * 6), s24_48k)
+    await stream.commit_audio()
+    assert calls == []
+
+    stream.prepare_audio(bytes(48000 * 6), s24_48k)
+    await stream.commit_audio()
+    assert calls == ["_resample_pcm_standalone", "_encode_transforms"]
+
+
+@pytest.mark.asyncio
+async def test_loop_and_worker_paths_deliver_identical_chunks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PCM and FLAC players get the same chunks whether encoding runs on the loop or a worker."""
+    rng = np.random.default_rng(7)
+    commits = [
+        (rng.random((960, 2), dtype=np.float32) - 0.5).astype("<f4").tobytes() for _ in range(30)
+    ]
+
+    async def _deliver() -> tuple[list[list[tuple[int, int, bytes]]], int]:
+        group = _DummyGroup(clients=[])
+        roles = [_transformer_role(group, cls) for cls in (PcmPassthrough, FlacEncoder)]
+        stream = PushStream(
+            loop=asyncio.get_running_loop(),
+            clock=ManualClock(now_us_value=1_000_000),
+            group=group,  # type: ignore[arg-type]
+        )
+        with monkeypatch.context() as tracking:
+            calls = _track_worker_calls(tracking)
+            for pcm in commits:
+                stream.prepare_audio(pcm, _F32_48K)
+                await stream.commit_audio()
+        received = [
+            [(chunk.timestamp_us, chunk.duration_us, bytes(chunk.data)) for chunk in role.received]
+            for role in roles
+        ]
+        return received, len(calls)
+
+    on_loop, loop_worker_calls = await _deliver()
+    monkeypatch.setattr(push_stream_module, "_LOOP_ENCODE_MAX_BYTES", -1)
+    on_worker, worker_calls = await _deliver()
+
+    assert all(on_loop)
+    assert on_loop == on_worker
+    assert loop_worker_calls < worker_calls
+
+
 @pytest.mark.asyncio
 async def test_stop_with_keep_stream_suppresses_stream_end(mock_loop: Any) -> None:
     """stop(keep_stream=True) tears down transport without emitting stream/end."""
@@ -1335,8 +1567,9 @@ async def test_non_main_pcm_catchup_does_not_anchor_to_far_channel_tail() -> Non
 
 
 @pytest.mark.asyncio
-async def test_non_main_pcm_catchup_first_chunk_meets_send_ahead() -> None:
-    """Encoder warm-up output before the joiner's send-ahead is not delivered."""
+@pytest.mark.parametrize("encode_us", [0, 3_000])
+async def test_non_main_pcm_catchup_first_chunk_meets_send_ahead(encode_us: int) -> None:
+    """Each joiner's first chunk meets its send-ahead after warm-up and encoding."""
 
     class TransformerA:
         pending_timestamp_us: int | None = None
@@ -1350,6 +1583,7 @@ async def test_non_main_pcm_catchup_first_chunk_meets_send_ahead() -> None:
             return 0
 
         def process(self, pcm: bytes, _ts: int, _dur: int) -> list[tuple[bytes, int]]:
+            clock.advance_us(encode_us)
             return [(pcm, 25_000)]
 
         def flush(self) -> list[tuple[bytes, int]]:
@@ -1432,12 +1666,14 @@ async def test_non_main_pcm_catchup_first_chunk_meets_send_ahead() -> None:
     await _drain_catchup_tasks(stream)
 
     assert role2.received
-    assert role2.received[0].timestamp_us >= now_us + 300_000
+    assert 300_000 <= role2.received[0].timestamp_us - clock.now_us() < 325_000
     assert role3.received
-    assert role3.received[0].timestamp_us >= now_us + 600_000
+    assert 600_000 <= role3.received[0].timestamp_us - clock.now_us() < 625_000
 
 
-async def _setup_deep_buffer_catchup_join() -> tuple[PushStream, _DummyRole, int]:
+async def _setup_deep_buffer_catchup_join(
+    joiner_transformer: Any = None,
+) -> tuple[PushStream, _DummyRole, int]:
     """Build a deep-buffer main-channel catch-up join and return (stream, joiner, tail).
 
     A live role drives an established 24-to-16-bit resampler, the PCM cache
@@ -1521,7 +1757,7 @@ async def _setup_deep_buffer_catchup_join() -> tuple[PushStream, _DummyRole, int
             sample_rate=48000,
             bit_depth=16,
             channels=2,
-            transformer=TransformerB(),
+            transformer=TransformerB() if joiner_transformer is None else joiner_transformer,
             channel_id=MAIN_CHANNEL,
             frame_duration_us=25_000,
         )
@@ -1596,6 +1832,344 @@ async def test_catchup_keeps_overlapping_commit_during_catchup() -> None:
     # The 20 ms past the old tail arrives as 960 s16 stereo frames.
     last = received[-1]
     assert (last.timestamp_us, len(last.data)) == (tail_us, 960 * 4)
+
+
+class _CountingBlockingTransformer(_BlockingTransformer):
+    """Blocking transformer that counts its process() calls and survives a reset while idle."""
+
+    lookahead_us = 0
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.process_calls = 0
+
+    def process(self, pcm: bytes, ts: int, dur: int) -> list[tuple[bytes, int]]:
+        self.process_calls += 1
+        return super().process(pcm, ts, dur)
+
+    def reset(self) -> None:
+        self.reset_calls += 1
+        self.reset_overlapped_process |= self.in_process
+        if self.in_process:
+            # Unblock process() so an overlapping reset fails the test instead of hanging it.
+            self.release.set()
+
+
+@pytest.mark.asyncio
+async def test_rejoin_while_cancelled_catchup_worker_call_is_pending_gets_the_whole_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A cancelled catch-up's pending worker call encodes nothing and leaves its key alone."""
+    entered = threading.Event()
+    gate = threading.Event()
+    outputs: list[list[CachedChunk]] = []
+    encode_slice = PushStream._encode_pcm_slice  # noqa: SLF001
+
+    def _gated_encode_slice(*args: Any) -> list[CachedChunk]:
+        output: list[CachedChunk] = []
+        outputs.append(output)
+        entered.set()
+        gate.wait(5.0)
+        output.extend(encode_slice(*args))
+        return output
+
+    monkeypatch.setattr(PushStream, "_encode_pcm_slice", _gated_encode_slice)
+    stream, joiner, tail_us = await _setup_deep_buffer_catchup_join()
+    (cancelled,) = stream._catchup_tasks.values()  # noqa: SLF001
+    assert await asyncio.to_thread(entered.wait, 5.0)
+
+    stream.on_role_leave(joiner)  # type: ignore[arg-type]
+    stream.on_role_join(joiner)  # type: ignore[arg-type]
+    gate.set()
+    await asyncio.wait([cancelled])
+    await _drain_catchup_tasks(stream)
+
+    reference_stream, reference, _tail_us = await _setup_deep_buffer_catchup_join()
+    await _drain_catchup_tasks(reference_stream)
+
+    assert outputs[0] == []
+    assert reference.received
+    assert [(c.timestamp_us, c.duration_us) for c in joiner.received] == [
+        (c.timestamp_us, c.duration_us) for c in reference.received
+    ]
+    last = joiner.received[-1]
+    assert last.timestamp_us + last.duration_us == tail_us
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("joiner_count", "leave_during_commit", "first_delay_us"),
+    [(1, True, 0), (2, False, 0), (2, True, 0), (2, False, 2_000_000)],
+)
+async def test_join_during_commit_after_same_format_leave_gets_the_whole_replay(
+    monkeypatch: pytest.MonkeyPatch,
+    joiner_count: int,
+    first_delay_us: int,
+    *,
+    leave_during_commit: bool,
+) -> None:
+    """Each deferred joiner gets the replay even if the commit grouped the previous user."""
+    resample_entered = asyncio.Event()
+    resample_gate = asyncio.Event()
+    resample_for_roles = PushStream._resample_for_roles  # noqa: SLF001
+
+    async def _gated_resample_for_roles(self: PushStream, *args: Any, **kwargs: Any) -> Any:
+        resample_entered.set()
+        await resample_gate.wait()
+        return await resample_for_roles(self, *args, **kwargs)
+
+    stream, leaver, tail_us = await _setup_deep_buffer_catchup_join()
+    await _drain_catchup_tasks(stream)
+    group = stream._group  # noqa: SLF001
+
+    def leave() -> None:
+        group.clients = [c for c in group.clients if leaver not in c.active_roles]
+        stream.on_role_leave(leaver)  # type: ignore[arg-type]
+
+    if not leave_during_commit:
+        leave()
+    monkeypatch.setattr(PushStream, "_resample_for_roles", _gated_resample_for_roles)
+    fmt = AudioFormat(sample_rate=48000, bit_depth=24, channels=2)
+    stream.prepare_audio(bytes(7200), fmt)
+    commit = asyncio.create_task(stream.commit_audio())
+    await resample_entered.wait()
+
+    if leave_during_commit:
+        leave()
+    req = leaver.get_audio_requirements()
+    assert req is not None
+    joiners = [_DummyRole(req) for _ in range(joiner_count)]
+    for joiner in joiners:
+        group.clients.append(_DummyClient([joiner]))
+        stream.on_role_join(joiner)  # type: ignore[arg-type]
+    if first_delay_us:
+        # Make the later target come first regardless of weak set iteration order.
+        first = next(iter(stream._pending_join_roles))  # noqa: SLF001
+        monkeypatch.setattr(first, "get_output_delay_us", lambda: first_delay_us)
+    resample_gate.set()
+    await commit
+    await _drain_catchup_tasks(stream)
+    stream.prepare_audio(bytes(7200), fmt)
+    await stream.commit_audio()
+
+    assert leaver.received
+    expected = [(c.timestamp_us, c.duration_us) for c in leaver.received]
+    expected.extend([(tail_us, 25_000), (tail_us + 25_000, 25_000)])
+    for joiner in joiners:
+        start_us = leaver.received[0].timestamp_us + joiner.get_output_delay_us()
+        assert [(c.timestamp_us, c.duration_us) for c in joiner.received] == [
+            span for span in expected if span[0] >= start_us
+        ]
+
+
+@pytest.mark.asyncio
+async def test_deferred_format_change_and_fresh_join_share_replay_from_the_earlier_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The switching player resumes at its old tail while the new player gets the backlog."""
+    switching = _make_role(required_lead_time_us=100_000)
+    group = _DummyGroup(clients=[_DummyClient([switching])])
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=ManualClock(), group=group)
+    fmt = AudioFormat(sample_rate=48000, bit_depth=16, channels=2)
+    for start_us in range(100_000, 5_000_000, 100_000):
+        stream.prepare_audio(bytes(19200), fmt)
+        await stream.commit_audio(play_start_us=start_us)
+
+    last = switching.received[-1]
+    resume_at_us = last.timestamp_us + last.duration_us
+    switching.received.clear()
+    old_req = switching.get_audio_requirements()
+    assert old_req is not None
+    req = replace(
+        old_req,
+        transformer=PcmPassthrough(
+            sample_rate=48000, bit_depth=16, channels=2, chunk_duration_us=25_000
+        ),
+    )
+    joiner = _DummyRole(req, required_lead_time_us=200_000)
+    resample = stream._resample_for_roles  # noqa: SLF001
+
+    async def resample_with_joins(*args: Any, **kwargs: Any) -> Any:
+        switching._requirements = req  # noqa: SLF001
+        stream.on_role_format_changed(switching, resume_at_us=resume_at_us)  # type: ignore[arg-type]
+        group.clients.append(_DummyClient([joiner]))
+        stream.on_role_join(joiner)  # type: ignore[arg-type]
+        return await resample(*args, **kwargs)
+
+    monkeypatch.setattr(stream, "_resample_for_roles", resample_with_joins)
+    stream.prepare_audio(bytes(4800), fmt)
+    await stream.commit_audio()
+    await _drain_catchup_tasks(stream)
+
+    assert [c.timestamp_us for c in joiner.received] == list(range(200_000, 5_025_000, 25_000))
+    assert [c.timestamp_us for c in switching.received] == [5_000_000]
+
+
+@pytest.mark.asyncio
+async def test_stop_while_catchup_encodes_ends_it_at_the_chunk_in_progress() -> None:
+    """stop() resets a catch-up's encoder after the chunk in progress and never encodes again."""
+    transformer = _CountingBlockingTransformer()
+    stream, _joiner, _tail_us = await _setup_deep_buffer_catchup_join(transformer)
+    (cancelled,) = stream._catchup_tasks.values()  # noqa: SLF001
+    assert await asyncio.to_thread(transformer.entered.wait, 5.0)
+    # Out of the audio pipeline, so only the cancelled catch-up resets the joiner's encoder.
+    stream._group.clients[-1].awaits_role_state = lambda _family: True  # type: ignore[method-assign]  # noqa: SLF001
+    # The worker already holds the real lock. stop() goes through the proxy,
+    # which lets process() finish only once stop() is about to wait for it.
+    stream._transformer_lock = _ReleaseBeforeAcquire(  # type: ignore[assignment]  # noqa: SLF001
+        stream._transformer_lock,  # noqa: SLF001
+        transformer.release,
+    )
+
+    reset_calls_before_stop = transformer.reset_calls
+    stream.stop()
+    reset_calls = transformer.reset_calls
+    await asyncio.wait([cancelled])
+
+    assert reset_calls == reset_calls_before_stop + 1
+    assert not transformer.reset_overlapped_process
+    assert transformer.process_calls == 1
+    assert transformer.reset_calls == reset_calls
+
+
+@pytest.mark.asyncio
+async def test_leave_while_catchup_encodes_leaves_its_key_to_a_replacement() -> None:
+    """A catch-up cancelled by a leave encodes nothing after its reset and leaves the key alone."""
+    transformer = _CountingBlockingTransformer()
+    stream, joiner, _tail_us = await _setup_deep_buffer_catchup_join(transformer)
+    ((cache_key, cancelled),) = stream._catchup_tasks.items()  # noqa: SLF001
+    assert await asyncio.to_thread(transformer.entered.wait, 5.0)
+    stream._transformer_lock = _ReleaseBeforeAcquire(  # type: ignore[assignment]  # noqa: SLF001
+        stream._transformer_lock,  # noqa: SLF001
+        transformer.release,
+    )
+
+    reset_calls_before_leave = transformer.reset_calls
+    stream.on_role_leave(joiner)  # type: ignore[arg-type]
+    reset_calls = transformer.reset_calls
+    # A replacement on the same key goes live before the cancelled catch-up finishes.
+    replacement_chunk = CachedChunk(
+        timestamp_us=0, duration_us=25_000, payload=b"live", byte_count=4
+    )
+    stream._role_chunk_cache[cache_key] = deque([replacement_chunk])  # noqa: SLF001
+    stream._transform_last_input_end_us[cache_key] = 25_000  # noqa: SLF001
+    await asyncio.wait([cancelled])
+
+    assert reset_calls > reset_calls_before_leave
+    assert not transformer.reset_overlapped_process
+    assert transformer.process_calls == 1
+    assert transformer.reset_calls == reset_calls
+    assert list(stream._role_chunk_cache[cache_key]) == [replacement_chunk]  # noqa: SLF001
+    assert stream._transform_last_input_end_us[cache_key] == 25_000  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_leave_while_catchup_encodes_clears_its_key_for_a_waiting_join() -> None:
+    """A leave that cancels a catch-up clears its key, also with a same-format join waiting."""
+    transformer = _CountingBlockingTransformer()
+    stream, joiner, _tail_us = await _setup_deep_buffer_catchup_join(transformer)
+    ((cache_key, cancelled),) = stream._catchup_tasks.items()  # noqa: SLF001
+    assert await asyncio.to_thread(transformer.entered.wait, 5.0)
+    waiting = _DummyRole(replace(joiner.get_audio_requirements()))
+    stream._group.clients.append(_DummyClient([waiting]))  # noqa: SLF001
+    # Its join waits for a commit in flight.
+    stream._pending_join_roles.add(waiting)  # type: ignore[arg-type]  # noqa: SLF001
+    partial = CachedChunk(timestamp_us=0, duration_us=25_000, payload=b"partial", byte_count=7)
+    stream._role_chunk_cache[cache_key] = deque([partial])  # noqa: SLF001
+    stream._transformer_lock = _ReleaseBeforeAcquire(  # type: ignore[assignment]  # noqa: SLF001
+        stream._transformer_lock,  # noqa: SLF001
+        transformer.release,
+    )
+
+    reset_calls_before_leave = transformer.reset_calls
+    stream.on_role_leave(joiner)  # type: ignore[arg-type]
+    # Unblock the worker so a leave that skips the lock fails the test instead of hanging it.
+    transformer.release.set()
+    await asyncio.wait([cancelled])
+
+    assert cache_key not in stream._role_chunk_cache  # noqa: SLF001
+    assert cache_key not in stream._transform_last_input_end_us  # noqa: SLF001
+    assert transformer.reset_calls == reset_calls_before_leave + 1
+    assert not transformer.reset_overlapped_process
+
+
+@pytest.mark.asyncio
+async def test_format_change_while_catchup_encodes_clears_the_old_key() -> None:
+    """A format change drops the old key's input end only after the catch-up chunk in progress."""
+    transformer = _CountingBlockingTransformer()
+    stream, joiner, _tail_us = await _setup_deep_buffer_catchup_join(transformer)
+    ((old_key, cancelled),) = stream._catchup_tasks.items()  # noqa: SLF001
+    assert await asyncio.to_thread(transformer.entered.wait, 5.0)
+    stream._transformer_lock = _ReleaseBeforeAcquire(  # type: ignore[assignment]  # noqa: SLF001
+        stream._transformer_lock,  # noqa: SLF001
+        transformer.release,
+    )
+    new_transformer = _CountingBlockingTransformer()
+    new_transformer.release.set()
+    joiner._requirements = replace(  # noqa: SLF001
+        joiner.get_audio_requirements(), sample_rate=44_100, transformer=new_transformer
+    )
+
+    stream.on_role_format_changed(joiner)  # type: ignore[arg-type]
+    await asyncio.wait([cancelled])
+    await _drain_catchup_tasks(stream)
+
+    assert old_key not in stream._transform_last_input_end_us  # noqa: SLF001
+
+
+def _move_to_another_channel(role: _DummyRole) -> None:
+    moved = _CountingBlockingTransformer()
+    moved.release.set()
+    role._requirements = replace(  # noqa: SLF001
+        role.get_audio_requirements(),
+        channel_id=UUID("77777777-7777-7777-7777-777777777777"),
+        transformer=moved,
+    )
+
+
+@pytest.mark.asyncio
+async def test_leave_after_a_channel_move_clears_the_key_its_catchup_started_on() -> None:
+    """A leave clears its cancelled catch-up's key, also once the role reports another channel."""
+    transformer = _CountingBlockingTransformer()
+    stream, joiner, _tail_us = await _setup_deep_buffer_catchup_join(transformer)
+    ((old_key, cancelled),) = stream._catchup_tasks.items()  # noqa: SLF001
+    assert await asyncio.to_thread(transformer.entered.wait, 5.0)
+    partial = CachedChunk(timestamp_us=0, duration_us=25_000, payload=b"partial", byte_count=7)
+    stream._role_chunk_cache[old_key] = deque([partial])  # noqa: SLF001
+    stream._transformer_lock = _ReleaseBeforeAcquire(  # type: ignore[assignment]  # noqa: SLF001
+        stream._transformer_lock,  # noqa: SLF001
+        transformer.release,
+    )
+    _move_to_another_channel(joiner)
+
+    reset_calls_before_leave = transformer.reset_calls
+    stream.on_role_leave(joiner)  # type: ignore[arg-type]
+    await asyncio.wait([cancelled])
+
+    assert old_key not in stream._role_chunk_cache  # noqa: SLF001
+    assert transformer.reset_calls == reset_calls_before_leave + 1
+    assert not transformer.reset_overlapped_process
+
+
+@pytest.mark.asyncio
+async def test_clear_after_a_channel_move_resets_the_encoder_its_catchup_started_with() -> None:
+    """clear() resets a catch-up's encoder, also once the role reports another channel."""
+    transformer = _CountingBlockingTransformer()
+    stream, joiner, _tail_us = await _setup_deep_buffer_catchup_join(transformer)
+    (cancelled,) = stream._catchup_tasks.values()  # noqa: SLF001
+    assert await asyncio.to_thread(transformer.entered.wait, 5.0)
+    stream._transformer_lock = _ReleaseBeforeAcquire(  # type: ignore[assignment]  # noqa: SLF001
+        stream._transformer_lock,  # noqa: SLF001
+        transformer.release,
+    )
+    _move_to_another_channel(joiner)
+
+    reset_calls_before_clear = transformer.reset_calls
+    stream.clear()
+    await asyncio.wait([cancelled])
+
+    assert transformer.reset_calls == reset_calls_before_clear + 1
+    assert not transformer.reset_overlapped_process
 
 
 @pytest.mark.asyncio
@@ -3094,6 +3668,40 @@ async def test_historical_audio_raises_after_historical_commit_on_channel() -> N
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("interrupt", "after_chunk"),
+    [(PushStream.clear, 1), (PushStream.clear, 2), (PushStream.stop, 1)],
+)
+async def test_interrupt_historical_injection(
+    interrupt: Callable[[PushStream], None], after_chunk: int
+) -> None:
+    """A clear or stop during the yield after a chunk must discard the remaining history."""
+    loop = asyncio.get_running_loop()
+
+    class InterruptingRole(_DummyRole):
+        def on_audio_chunk(self, chunk: AudioChunk) -> None:
+            super().on_audio_chunk(chunk)
+            if len(self.received) == after_chunk:
+                loop.call_soon(interrupt, stream)
+
+    role = InterruptingRole(AudioRequirements(sample_rate=48000, bit_depth=16, channels=2))
+    group = _DummyGroup(clients=[_DummyClient([role])])
+    stream = PushStream(loop=loop, clock=ManualClock(), group=group)
+    stream.prepare_historical_audio(_tone(1), _FORMAT_48K)
+    stream.prepare_historical_audio(_tone(2), _FORMAT_48K)
+
+    timestamp = await stream.commit_audio()
+
+    assert len(role.received) == after_chunk
+    assert not stream.get_cached_pcm_chunks()
+    if interrupt is PushStream.clear:
+        assert timestamp == DEFAULT_INITIAL_DELAY_US
+        stream.prepare_historical_audio(_tone(3), _FORMAT_48K)
+    else:
+        assert timestamp == role.received[0].timestamp_us + role.received[0].duration_us
+
+
+@pytest.mark.asyncio
 async def test_historical_audio_respects_explicit_start_time() -> None:
     """Historical audio can be anchored to an explicit start timestamp."""
     group = _DummyGroup(clients=[])
@@ -4065,12 +4673,14 @@ async def test_encode_pcm_sequence_expands_s24_before_flac_encoder(
     assert captured_chunk == _expand_packed_s24_to_s32(packed_pcm)
 
 
-def test_encode_pcm_sequence_yields_while_replaying_deep_cache(
+@pytest.mark.asyncio
+async def test_encode_pcm_sequence_encodes_deep_cache_on_worker_threads(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A deep PCM cache is encoded across several loop steps, without changing output."""
+    """A deep PCM cache is encoded in slices on worker threads, without changing output."""
+    worker_calls = _track_worker_calls(monkeypatch)
 
-    def _encode() -> tuple[int, list[CachedChunk]]:
+    async def _encode() -> list[CachedChunk]:
         stream = PushStream(loop=MagicMock(), clock=ManualClock(), group=_DummyGroup(clients=[]))
         encoder = PcmPassthrough(sample_rate=48_000, bit_depth=16, channels=2)
         req = AudioRequirements(
@@ -4082,7 +4692,7 @@ def test_encode_pcm_sequence_yields_while_replaying_deep_cache(
             frame_duration_us=25_000,
         )
         # 3 seconds of cached PCM in 100ms chunks, as the producer buffers it. The source
-        # rate differs from the target so a resampler carries FIR state across the yields,
+        # rate differs from the target so a resampler carries FIR state across the slices,
         # and the audio is a ramp rather than silence so any lost state changes the bytes.
         chunks = [
             CachedPCMChunk(
@@ -4095,25 +4705,20 @@ def test_encode_pcm_sequence_yields_while_replaying_deep_cache(
             )
             for index in range(30)
         ]
-        # Drive the coroutine by hand so every suspension point is counted.
-        coro = stream._encode_pcm_sequence(chunks, encoder, req, MAIN_CHANNEL)  # noqa: SLF001
-        yields = 0
-        while True:
-            try:
-                coro.send(None)
-            except StopIteration as stop:
-                return yields, stop.value
-            yields += 1
+        return await stream._encode_pcm_sequence(chunks, encoder, req, MAIN_CHANNEL)  # noqa: SLF001
 
-    yields, encoded = _encode()
-    monkeypatch.setattr(push_stream_module, "_PCM_SEQUENCE_YIELD_INTERVAL_US", 10**12)
-    single_step_yields, single_step_encoded = _encode()
+    encoded = await _encode()
+    sliced_calls = list(worker_calls)
+    worker_calls.clear()
+    monkeypatch.setattr(push_stream_module, "_PCM_SEQUENCE_SLICE_US", 10**12)
+    on_loop_encoded = await _encode()
 
-    assert single_step_yields == 0
-    assert yields >= 5
+    assert worker_calls == []
+    assert len(sliced_calls) >= 5
+    assert set(sliced_calls) == {"_encode_pcm_slice"}
     assert encoded
     assert [(c.timestamp_us, c.duration_us, c.payload) for c in encoded] == [
-        (c.timestamp_us, c.duration_us, c.payload) for c in single_step_encoded
+        (c.timestamp_us, c.duration_us, c.payload) for c in on_loop_encoded
     ]
 
 
@@ -4831,6 +5436,34 @@ async def test_sleep_to_limit_buffer_accounts_for_output_delay() -> None:
     # ahead_us = 5.25 s < 5.5 s → no sleep.
     await stream.sleep_to_limit_buffer(max_buffer_us=500_000)
     # Test passes by returning immediately (no hang).
+
+
+@pytest.mark.asyncio
+async def test_steady_commit_reads_role_requirements_a_bounded_number_of_times() -> None:
+    """A commit and its buffer limit check read a role's requirements at most 5 times."""
+    group = _DummyGroup(clients=[])
+    role = _make_role()
+    group.clients.append(_DummyClient([role]))
+    stream = PushStream(loop=asyncio.get_running_loop(), clock=ManualClock(), group=group)
+    fmt = AudioFormat(sample_rate=48000, bit_depth=16, channels=2)
+    stream.prepare_audio(bytes(4800), fmt)
+    await stream.commit_audio()
+
+    reads = 0
+    get_audio_requirements = role.get_audio_requirements
+
+    def counting_get_audio_requirements() -> AudioRequirements | None:
+        nonlocal reads
+        reads += 1
+        return get_audio_requirements()
+
+    role.get_audio_requirements = counting_get_audio_requirements  # type: ignore[method-assign]
+    stream.prepare_audio(bytes(4800), fmt)
+    await stream.commit_audio()
+    await stream.sleep_to_limit_buffer(max_buffer_us=30_000_000)
+
+    assert len(role.received) == 2
+    assert reads <= 5
 
 
 @pytest.mark.asyncio
@@ -6395,6 +7028,41 @@ async def test_late_joiner_after_clear_from_gets_the_replaced_audio(
     joined = _client_buffer(joiner_conn)
     assert joined[0][0] < starts[60] < joined[-1][0]
     assert joined == [chunk for chunk in _client_buffer(conn) if chunk[0] >= joined[0][0]]
+
+
+@pytest.mark.asyncio
+async def test_clear_from_after_catchup_names_a_chunk_sent_to_the_joiner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timed clear just after replay must refer to a chunk the joining player received."""
+    loop = asyncio.get_running_loop()
+    clock = ManualClock()
+    group = _DummyGroup(clients=[_DummyClient([_make_role(required_lead_time_us=0)])])
+    stream = PushStream(loop=loop, clock=clock, group=group)
+    for index in range(8):
+        stream.prepare_audio(_tone(1), _FORMAT_48K)
+        await stream.commit_audio(play_start_us=1_000_000 + index * 25_000)
+
+    clock.advance_us(1_000_000)
+    client, conn = _make_connected_player(loop, group, "joiner", clock=clock)
+    role = client.role("player@v1")
+    assert role is not None
+    role.min_buffer_ms = role.required_lead_time_ms = 0
+    encode = stream._encode_catchup_sequence  # noqa: SLF001
+
+    async def slow_encode(*args: Any, **kwargs: Any) -> list[CachedChunk]:
+        chunks = await encode(*args, **kwargs)
+        clock.advance_us(35_000)
+        return chunks
+
+    monkeypatch.setattr(stream, "_encode_catchup_sequence", slow_encode)
+    stream.on_role_join(role)
+    await _drain_catchup_tasks(stream)
+    sent = {unpack_player_audio_header(data).timestamp_us for data in conn.sent_binary}
+
+    assert await stream.clear_from(1_100_000)
+    (clear,) = [msg for msg in conn.wire if isinstance(msg, StreamClearMessage)]
+    assert clear.payload.from_timestamp in sent
 
 
 @pytest.mark.asyncio

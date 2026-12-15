@@ -271,6 +271,21 @@ def test_values_do_not_depend_on_chunk_length() -> None:
             assert (f.f_peak_freq, f.f_peak_amp) == (ref.f_peak_freq, ref.f_peak_amp)
 
 
+def test_block_product_calls_stay_small(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 500 ms chunk filters in block product calls of at most 4 rows."""
+    calls: list[int] = []
+    matmul = np.matmul
+
+    def spy(a: np.ndarray, b: np.ndarray, **kwargs: np.ndarray) -> np.ndarray:
+        calls.append(a.shape[0])
+        return matmul(a, b, **kwargs)
+
+    monkeypatch.setattr(np, "matmul", spy)
+    _feed(_extractor(("loudness",)), _tone(1_000.0, 0.5), chunk_frames=24_000)
+    assert calls
+    assert max(calls) <= 4
+
+
 def test_spectrum_bin_sums_unweighted_power() -> None:
     """A display bin around a full-scale 100 Hz sine holds all of its power, about -3 dB."""
     extractor = _extractor(
@@ -459,6 +474,19 @@ def test_reset_clears_emit_cursor_and_buffer() -> None:
     pcm = sine_pcm_16bit(sample_rate=48_000, channels=2, hz=1000.0, duration_s=0.05)
     frames = extractor.process_chunk(pcm, 9_000_000)
     assert frames[0].timestamp_us == 9_000_000 + _FIRST_FRAME_OFFSET_US
+
+
+@pytest.mark.parametrize("next_ts_us", [10_000_000, 30_000_000])
+def test_buffers_shrink_after_a_long_chunk(next_ts_us: int) -> None:
+    """The room a 10 s chunk needed is given back with the next chunk, also after a jump."""
+    extractor = _extractor(("loudness", "f_peak"))
+    capacity = extractor._buffer.shape[1]  # noqa: SLF001
+
+    _feed(extractor, np.zeros((480_000, 2)), chunk_frames=480_000)
+    _feed(extractor, np.zeros((1_200, 2)), start_ts_us=next_ts_us)
+
+    assert extractor._buffer.shape[1] == capacity  # noqa: SLF001
+    assert extractor._k_prefix.size == capacity + 1  # noqa: SLF001
 
 
 def test_reset_lets_frames_restart_at_earlier_timestamps() -> None:

@@ -42,7 +42,6 @@ from dataclasses import dataclass
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any, cast
 
-import orjson
 from aiohttp import ClientWebSocketResponse, WSMessage, WSMsgType, web
 from mashumaro.exceptions import SuitableVariantNotFoundError
 
@@ -155,6 +154,7 @@ from aiosendspin.util import (
     _peek_message_type,
     create_task,
     finish_despite_cancel,
+    json_loads,
     truncate_utf8,
 )
 
@@ -657,12 +657,9 @@ class SendspinConnection:
         roles_to_drop = list(self._epoch_by_role.keys()) if roles is None else roles
         for role in roles_to_drop:
             self._epoch_by_role[role] += 1
-            if role in self._blocked_until_us:
-                # The backpressure deadline was computed against audio that is
-                # now invalid; new-epoch work must not wait behind it.
-                self._blocked_until_us.pop(role, None)
-                self._block_generation[role] += 1
-                self._schedule_role_head(role)
+            # The backpressure deadline was computed against audio that is
+            # now invalid. New-epoch work must not wait behind it.
+            self._unblock_role(role)
         self._wake_writer()
 
     def _drop_pending_binary_from(self, roles: list[str] | None, timestamp_us: int) -> None:
@@ -682,11 +679,8 @@ class SendspinConnection:
                 self._role_queues[role] = kept
             # Messages queued from here on sort after the kept ones, not after the dropped ones.
             self._last_enqueued_ts_by_role[role] = max((item[0] for item in kept), default=0)
-            if role in self._blocked_until_us:
-                # The backpressure deadline may belong to a dropped message.
-                self._blocked_until_us.pop(role, None)
-                self._block_generation[role] += 1
-                self._schedule_role_head(role)
+            # The backpressure deadline may belong to a dropped message.
+            self._unblock_role(role)
         self._pending_binary = [
             pending
             for pending in self._pending_binary
@@ -1199,7 +1193,7 @@ class SendspinConnection:
 
         With ``active_families``, client/state objects of other roles are dropped unparsed.
         """
-        decoded = orjson.loads(raw_message)
+        decoded = json_loads(raw_message)
         if active_families is not None:
             decoded = cls._drop_inactive_role_objects(decoded, active_families)
         return cls._client_message_from_dict(decoded)
@@ -1513,7 +1507,7 @@ class SendspinConnection:
     async def _ingest_client_hello_checked(self, text: str) -> bool:  # noqa: PLR0915
         """Body of the hello exchange; raises ClientComplianceError in strict mode."""
         try:
-            decoded = orjson.loads(text)
+            decoded = json_loads(text)
             payload = decoded.get("payload") if isinstance(decoded, dict) else None
             if self.is_encrypted and isinstance(payload, dict):
                 # Encrypted clients send client_id and version in client/init, so drop any copies.
@@ -2820,7 +2814,7 @@ class SendspinConnection:
 
     @staticmethod
     def _has_payload_object(text: str) -> bool:
-        return isinstance(orjson.loads(text).get("payload"), dict)
+        return isinstance(json_loads(text).get("payload"), dict)
 
     def _log_unknown_message_type(self, message_type: str) -> None:
         """Log an ignored message type, warning once per distinct type."""
@@ -3079,13 +3073,22 @@ class SendspinConnection:
         self._client_state_received = True
 
         for role in self._client.active_roles:
-            role.on_client_state(payload)
+            self._dispatch_role_state(role, payload)
         if became_available:
             # After the dispatch, so streams start from this state's role configuration.
             await self._client.handle_availability_change(available=True)
         if released:
             # After the dispatch, so the join schedules with this state's timing.
             self._release_roles(released)
+
+    def _dispatch_role_state(self, role: Role, payload: ClientStatePayload) -> None:
+        previous_delay_us = (
+            role.get_output_delay_us() if role.role_family in self._blocked_until_us else None
+        )
+        role.on_client_state(payload)
+        if previous_delay_us is not None and role.get_output_delay_us() != previous_delay_us:
+            self._unblock_role(role.role_family)
+            self._wake_writer()
 
     @staticmethod
     def _role_state_objects(payload: ClientStatePayload) -> dict[str, object]:
@@ -3405,6 +3408,11 @@ class SendspinConnection:
         self._block_generation[role] = generation
         heapq.heappush(self._delayed_roles, (ready_at_us, generation, role))
 
+    def _unblock_role(self, role: str) -> None:
+        if self._blocked_until_us.pop(role, None) is not None:
+            self._block_generation[role] += 1
+            self._schedule_role_head(role)
+
     def _promote_ready_roles(self, now_us: int) -> None:
         while self._delayed_roles and self._delayed_roles[0][0] <= now_us:
             ready_at_us, generation, role = heapq.heappop(self._delayed_roles)
@@ -3585,6 +3593,10 @@ class SendspinConnection:
                         end_time_us=entry.binary.buffer_end_time_us,
                     ),
                 )
+                if wait_us > 0:
+                    wait_us += buffer_tracker.pacing_slack_us(
+                        wait_us, duration_needed_us, handling_role.get_min_buffer_us()
+                    )
 
         if wait_us > 0:
             # Block this role until buffer has space

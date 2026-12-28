@@ -1491,7 +1491,7 @@ class SendspinServer:
             elif host != "0.0.0.0":
                 interfaces = [host]
             else:
-                interfaces = InterfaceChoice.All  # fork NET-15: Default = default route only
+                interfaces = InterfaceChoice.Default
             self._zc = AsyncZeroconf(ip_version=IPVersion.V4Only, interfaces=interfaces)
 
             if advertise_addresses is not None:
